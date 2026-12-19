@@ -80,22 +80,34 @@ A bare ESP-12S has no USB port, so you flash it **once** on your desk using a **
 | **External `3.3V` Regulator** | **Pin 8 (`VCC`) & Pin 3 (`EN`)** | *(Most FTDI chip built-in 3.3V pins only supply 50 mA, which crashes during flash/WiFi boot — power `VCC` from a dedicated 3.3V LDO powered from the USB 5V pin!)* |
 | **Flash jumper / button to `GND`** | **Pin 12 — `GPIO0`** | Hold `GPIO0` connected to `GND` while powering on (or while tapping `RST` Pin 1 to `GND`) to enter UART Flash Mode |
 
-### Step-by-Step Upload Procedure in Arduino IDE
+### Step-by-Step CLI Upload Procedure (`arduino-cli` + `make`)
 
 1. Copy `firmware/LG_ACRemote/config.example.h` → `firmware/LG_ACRemote/config.h` and fill in your WiFi, Vercel `WS_HOST`, and `DEVICE_SECRET_KEY`.
-2. Open `firmware/LG_ACRemote/LG_ACRemote.ino` in Arduino IDE.
-3. Configure **Tools** menu for the bare ESP-12S:
-   - **Board**: `Generic ESP8266 Module`
-   - **CPU Frequency**: **`80 MHz`** *(Keep at 80 MHz! `TIMING_OFFSET 1.575` in `ac_injector.h` is calibrated for 80 MHz.)*
-   - **Flash Size**: `4MB (FS:none OTA:~1019KB)` *(or `4MB (FS:1MB OTA:~1019KB)` — OTA partition is required for wireless updates)*
-   - **Flash Mode**: `DOUT (compatible)` *(or `DIO`)*
-   - **Reset Method**: `no dtr (aka ck)` if putting into flash mode manually
-   - **Upload Speed**: `115200`
-4. **Enter Bootloader Mode**:
+2. Verify your USB-to-TTL serial port appears:
+   ```bash
+   make -C firmware ports
+   ```
+3. **Enter Bootloader Mode on the ESP-12S**:
    - Connect **Pin 12 (`GPIO0`)** to **`GND`**.
    - Briefly tap **Pin 1 (`RST`)** to **`GND`** and release (or power-cycle 3.3V) while `GPIO0` is still grounded.
-   - Click **Upload** in Arduino IDE.
-5. **Boot Normally**:
+4. **Compile & Flash over USB-to-TTL** (`80 MHz`, `4MB` Flash w/ `~1MB` OTA slot, `DOUT`, `no dtr` are preconfigured in `firmware/Makefile`):
+   ```bash
+   make -C firmware flash-esp12s
+   # Or specify port explicitly if multiple USB devices are connected:
+   make -C firmware flash-esp12s PORT=/dev/cu.usbserial-XXXX
+   ```
+5. **Boot Normally & Check Logs**:
    - Once upload reaches `100%`, **disconnect `GPIO0` from `GND`** and tap `RST` to `GND` (or power-cycle).
-   - Open **Serial Monitor (`115200` baud)** — you will see `[WiFi] Connected` and `[WS] Connected to <your-app>.vercel.app/ws`.
-6. Solder/install the flashed ESP-12S + 3.3V regulator inside your AC. Any future firmware tweaks can now be flashed over WiFi via **Tools → Port → `lg-ac-remote` (Network Port)**!
+   - Open the CLI Serial Monitor (`115200` baud):
+     ```bash
+     make -C firmware monitor
+     ```
+   - Confirm you see `[WiFi] Connected` and `[WS] Connected to <your-app>.vercel.app/ws`.
+6. **Wireless Updates Inside the AC (ArduinoOTA)**:
+   - Install the flashed ESP-12S + 3.3V regulator inside your AC.
+   - All future firmware updates run wirelessly from your terminal without opening the AC:
+     ```bash
+     make -C firmware ota-esp12s HOST=lg-ac-remote.local
+     # Or by IP address (and optional OTA password if enabled in config.h):
+     make -C firmware ota-esp12s HOST=192.168.1.50 AUTH=your-ota-password
+     ```

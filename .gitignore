@@ -11,8 +11,9 @@ dist/
 # Local development data fallback
 .data/
 
-# Firmware local secrets (keep config.example.h tracked)
+# Firmware local secrets & build artifacts (keep config.example.h tracked)
 firmware/LG_ACRemote/config.h
+firmware/build/
 
 # OS & editor files
 .DS_Store

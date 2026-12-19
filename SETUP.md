@@ -79,19 +79,37 @@ Open `firmware/LG_ACRemote/config.h` and fill in:
 #define DEVICE_SECRET_KEY "paste-same-device-secret-here"
 ```
 
-### B. Install Board & Libraries in Arduino IDE
-1. **ESP8266 Core**:
-   - **Preferences → Additional Boards Manager URLs**: `https://arduino.esp8266.com/stable/package_esp8266com_index.json`
-   - **Tools → Board → Boards Manager**: Install **esp8266** (`v3.1+`), then select **NodeMCU 1.0 (ESP-12E Module)**.
-2. **Required Libraries** (**Tools → Manage Libraries**):
-   - **WebSockets** by *Markus Sattler* (`v2.4.0+`)
-   - **ArduinoJson** by *Benoit Blanchon* (`v7.0.0+`)
+### B. Minimal CLI Toolchain (`arduino-cli` — Already Installed on This Mac)
+All flashing tools (`arduino-cli`, `esp8266:esp8266` core, `esptool`, `espota.py`, `WebSockets`, and `ArduinoJson`) are pre-installed. If setting up on a fresh machine later, run:
+```bash
+brew install arduino-cli
+arduino-cli config add board_manager.additional_urls https://arduino.esp8266.com/stable/package_esp8266com_index.json
+arduino-cli core update-index
+arduino-cli core install esp8266:esp8266
+arduino-cli lib install WebSockets ArduinoJson
+```
 
-### C. Compile & Upload
-1. Open `firmware/LG_ACRemote/LG_ACRemote.ino` in Arduino IDE.
-2. Verify hardware wiring: **Pin `D5`** → AC signal injection line (and common `GND`).
-3. **First upload**: Connect ESP8266 via USB, select its serial port, and click **Upload**.
-4. **Future wireless uploads (ArduinoOTA)**: Once running on WiFi, `lg-ac-remote` appears under **Tools → Port → Network Ports** for wireless flashing.
+### C. Compile, Flash (USB) & Update Wirelessly (ArduinoOTA) via CLI
+Verify hardware wiring first: **GPIO 14** (`D5` on NodeMCU / **Pad 5** on bare ESP-12S) → AC signal injection line, plus common `GND` (see [firmware/ESP12S_SETUP.md](./firmware/ESP12S_SETUP.md) for bare ESP-12S 3.3V power & USB-TTL bootloader wiring).
+
+```bash
+# 1. List detected USB serial ports & network mDNS OTA devices
+make -C firmware ports
+
+# 2A. First-time USB flash — NodeMCU 1.0 (auto-detects USB port, or pass PORT=/dev/cu.xxx)
+make -C firmware flash-nodemcu
+
+# 2B. First-time USB-TTL flash — Bare ESP-12S (hold GPIO0 to GND at reset first)
+make -C firmware flash-esp12s
+
+# 3. Open 115200 baud Serial Monitor in terminal (Ctrl+C to exit)
+make -C firmware monitor
+
+# 4. Future wireless updates via ArduinoOTA (works with mDNS hostname or IP, e.g. HOST=192.168.1.50)
+make -C firmware ota-nodemcu HOST=lg-ac-remote.local
+make -C firmware ota-esp12s  HOST=lg-ac-remote.local
+# (If OTA_PASSWORD is enabled in config.h, append AUTH=your-ota-password)
+```
 
 ---
 
