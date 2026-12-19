@@ -41,16 +41,11 @@ function loadLocalEnvFiles(): void {
 loadLocalEnvFiles()
 
 function parseRedirectUris(raw: string | undefined): string[] {
-  const defaults = [
-    'https://oauth-redirect.googleusercontent.com/r/acremote-0b610',
-    'https://oauth-redirect-sandbox.googleusercontent.com/r/acremote-0b610',
-  ]
-  if (!raw || !raw.trim()) return defaults
-  const parsed = raw
+  if (!raw || !raw.trim()) return []
+  return raw
     .split(',')
     .map((u) => u.trim())
     .filter(Boolean)
-  return parsed.length > 0 ? parsed : defaults
 }
 
 export interface AppConfig {

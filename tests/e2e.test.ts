@@ -23,7 +23,7 @@ const TEST_CONFIG: AppConfig = {
     clientId: 'google-home-client',
     clientSecret: 'test-google-oauth-secret',
     redirectUris: [
-      'https://oauth-redirect.googleusercontent.com/r/acremote-0b610',
+      'https://oauth-redirect.googleusercontent.com/r/test-project-id',
     ],
   },
   storage: {
