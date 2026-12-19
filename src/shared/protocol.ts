@@ -141,6 +141,35 @@ export function clampTemperature(temp: number): number {
   return Math.min(MAX_TEMP_C, Math.max(MIN_TEMP_C, rounded))
 }
 
+/**
+ * Snaps incoming Google Home float setpoints (like 0.5°C dial steps) to whole 1°C integers.
+ * Google Home's TemperatureSetting UI steps by ±0.5°C in Celsius mode; naive Math.round(23.5)
+ * would round back UP to 24 and swallow single minus-button taps! Rounding in the direction
+ * of change ensures every single + or - tap steps by a full 1°C and snaps the UI cleanly.
+ */
+export function snapSetpointToWholeDegree(
+  rawTarget: number,
+  currentTemp: number
+): number {
+  if (!Number.isFinite(rawTarget)) return clampTemperature(currentTemp)
+  const diff = rawTarget - currentTemp
+  if (diff === 0) return clampTemperature(currentTemp)
+
+  // Single ±0.5°C (or sub-degree) nudge on the Google Home dial -> step a full ±1°C
+  if (Math.abs(diff) < 1) {
+    return clampTemperature(diff > 0 ? currentTemp + 1 : currentTemp - 1)
+  }
+
+  // Larger jump landing on .5 -> round in the direction of movement
+  if (Math.abs(rawTarget % 1) === 0.5) {
+    return clampTemperature(
+      diff > 0 ? Math.ceil(rawTarget) : Math.floor(rawTarget)
+    )
+  }
+
+  return clampTemperature(rawTarget)
+}
+
 export function isValidActiveMode(mode: unknown): mode is ACActiveMode {
   return (
     typeof mode === 'string' &&

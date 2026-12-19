@@ -546,4 +546,83 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
 
     reconnectedWs.close()
   })
+
+  it('snaps Google Home ±0.5°C dial steps to full ±1°C integers in both directions', async () => {
+    const { bundle, baseUrl } = await startTestServer()
+    activeBundles.push(bundle)
+
+    const { accessToken } = await completeOAuthFlow(baseUrl)
+
+    // Default starts at 24°C. Single '-' tap in Google Home app sends 23.5 -> should snap down to 23°C!
+    const downRes = await fetch(`${baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-half-step-down',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command:
+                        'action.devices.commands.ThermostatTemperatureSetpoint',
+                      params: { thermostatTemperatureSetpoint: 23.5 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+    const downBody = (await downRes.json()) as any
+    assert.equal(
+      downBody.payload.commands[0].states.thermostatTemperatureSetpoint,
+      23
+    )
+
+    // From 23°C, single '+' tap in Google Home app sends 23.5 -> should snap up to 24°C!
+    const upRes = await fetch(`${baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-half-step-up',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command:
+                        'action.devices.commands.ThermostatTemperatureSetpoint',
+                      params: { thermostatTemperatureSetpoint: 23.5 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+    const upBody = (await upRes.json()) as any
+    assert.equal(
+      upBody.payload.commands[0].states.thermostatTemperatureSetpoint,
+      24
+    )
+  })
 })

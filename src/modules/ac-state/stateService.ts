@@ -9,6 +9,7 @@ import {
   isValidActiveMode,
   isValidFanSpeed,
   normalizeACState,
+  snapSetpointToWholeDegree,
   type StateUpdateSource,
 } from '../../shared/protocol.js'
 
@@ -139,10 +140,10 @@ export class ACStateService {
             if (!Number.isFinite(rawTemp)) {
               throw new Error('Invalid thermostatTemperatureSetpoint')
             }
-            const clamped = clampTemperature(rawTemp)
-            if (next.temperature !== clamped) {
-              next.temperature = clamped
-              actions.push({ type: 'temperature', temperature: clamped })
+            const snapped = snapSetpointToWholeDegree(rawTemp, next.temperature)
+            if (next.temperature !== snapped) {
+              next.temperature = snapped
+              actions.push({ type: 'temperature', temperature: snapped })
             }
             if (next.toggles.high_cool) {
               next.toggles.high_cool = false
@@ -155,7 +156,13 @@ export class ACStateService {
               params.thermostatTemperatureRelativeDegree ?? 0
             )
             if (Number.isFinite(delta) && delta !== 0) {
-              const clamped = clampTemperature(next.temperature + delta)
+              const wholeDelta =
+                Math.abs(delta) < 1
+                  ? delta > 0
+                    ? 1
+                    : -1
+                  : Math.round(delta)
+              const clamped = clampTemperature(next.temperature + wholeDelta)
               if (next.temperature !== clamped) {
                 next.temperature = clamped
                 actions.push({ type: 'temperature', temperature: clamped })
