@@ -1,0 +1,433 @@
+/**
+ * LG AC Remote Firmware v2.0 (ESP8266 / NodeMCU)
+ *
+ * - Real-time bidirectional WebSocket client (`wss://`) to Vercel Fluid Compute
+ * - Untouched LG AC wire/IR injection engine (`ac_injector.h`)
+ * - EEPROM state persistence (`state_store.h`) so power cycles never reset temperature
+ * - Minimal state-diff execution (no duplicate beeps, no 5-min reconnect beeps)
+ * - ArduinoOTA wireless firmware updates preserved (Blynk removed to save BearSSL RAM)
+ *
+ * Required Arduino Libraries:
+ *   1. WebSockets by Markus Sattler (links2004) >= 2.4.0
+ *   2. ArduinoJson by Benoit Blanchon >= 7.0.0
+ */
+
+#include <ESP8266WiFi.h>
+#include <ESP8266mDNS.h>
+#include <WiFiUdp.h>
+#include <ArduinoOTA.h>
+#include <WebSocketsClient.h>
+#include <ArduinoJson.h>
+
+#if __has_include("config.h")
+  #include "config.h"
+#else
+  #error "Missing config.h! Copy firmware/LG_ACRemote/config.example.h to firmware/LG_ACRemote/config.h and set your WiFi & Vercel credentials."
+#endif
+
+#include "ac_injector.h"
+#include "state_store.h"
+
+#define FIRMWARE_VERSION "2.0.0"
+#define INTER_SIGNAL_GAP_MS 160
+
+static WebSocketsClient webSocket;
+static char wsExtraHeaders[192];
+
+static PersistedACState localState;
+static bool hasPersistedState = false;
+static bool wsConnected = false;
+static unsigned long lastWifiCheckMs = 0;
+
+// ----------------------------------------------------------------------------
+// Protocol Mapping Helpers
+// ----------------------------------------------------------------------------
+
+static uint8_t parseOperatingMode(const char* modeStr) {
+    if (!modeStr) return OP_MODE_COOL;
+    if (strcmp(modeStr, "fan-only") == 0) return OP_MODE_FAN_ONLY;
+    if (strcmp(modeStr, "dry") == 0) return OP_MODE_DRY;
+    return OP_MODE_COOL;
+}
+
+static uint8_t parseFanSpeedIndex(const char* fanStr) {
+    if (!fanStr) return HIGH_SPEED;
+    if (strcmp(fanStr, "high_key") == 0 || strcmp(fanStr, "high") == 0) return HIGH_SPEED;
+    if (strcmp(fanStr, "medium_key") == 0 || strcmp(fanStr, "medium") == 0) return MID_SPEED;
+    if (strcmp(fanStr, "low_key") == 0 || strcmp(fanStr, "low") == 0) return LOW_SPEED;
+    if (strcmp(fanStr, "auto_key") == 0 || strcmp(fanStr, "auto") == 0) return AUTO_SPEED;
+    return HIGH_SPEED;
+}
+
+static void syncInjectorGlobalsFromState(const PersistedACState& st) {
+    int tempOffset = (int)st.tempCelsius - 18;
+    setDefaultTemp(tempOffset);
+    setDefaultFan((int)st.fanIndex);
+}
+
+// ----------------------------------------------------------------------------
+// Smart Minimal-Diff Hardware Execution
+// ----------------------------------------------------------------------------
+
+static void injectOperatingStateFrame(const PersistedACState& target) {
+    syncInjectorGlobalsFromState(target);
+    if (target.mode == OP_MODE_FAN_ONLY) {
+        remote(FANONLY, target.fanIndex);
+    } else if (target.mode == OP_MODE_DRY) {
+        remote(MONSOON, target.fanIndex);
+    } else {
+        // Cool mode encodes both temperature and fan speed in a single frame
+        remote(TEMP, (int)target.tempCelsius - 18);
+    }
+}
+
+static void applyHardwareTransition(
+    const PersistedACState& prev,
+    const PersistedACState& next,
+    bool forceLightToggle,
+    bool forceHighCoolPulse
+) {
+    syncInjectorGlobalsFromState(next);
+
+    // Case 1: Turning AC OFF
+    if (!next.on) {
+        if (prev.on || !hasPersistedState) {
+            Serial.println(F("[AC] Injecting POWER OFF"));
+            remote(POWER, 0);
+        }
+        if ((next.light != prev.light) || forceLightToggle) {
+            delay(INTER_SIGNAL_GAP_MS);
+            Serial.println(F("[AC] Injecting DISPLAYLIGHT toggle"));
+            remote(DISPLAYLIGHT, 1);
+        }
+        return;
+    }
+
+    // Case 2: Turning AC ON from OFF
+    if (!prev.on || !hasPersistedState) {
+        Serial.printf("[AC] Injecting POWER ON (temp=%uC, fan=%u)\n", next.tempCelsius, next.fanIndex);
+        remote(POWER, 1);
+
+        // POWER ON starts in Cool mode at currentTemp & currentFanSpeed;
+        // switch mode only if target mode is Fan-Only or Dry/Monsoon.
+        if (next.mode == OP_MODE_FAN_ONLY) {
+            delay(INTER_SIGNAL_GAP_MS);
+            remote(FANONLY, next.fanIndex);
+        } else if (next.mode == OP_MODE_DRY) {
+            delay(INTER_SIGNAL_GAP_MS);
+            remote(MONSOON, next.fanIndex);
+        }
+
+        if (next.swing != prev.swing || next.swing) {
+            delay(INTER_SIGNAL_GAP_MS);
+            remote(SWING, next.swing ? 1 : 0);
+        }
+
+        if (next.highCool || forceHighCoolPulse) {
+            delay(INTER_SIGNAL_GAP_MS);
+            remote(HIGHCOOL, 1);
+        }
+
+        if ((next.light != prev.light) || forceLightToggle) {
+            delay(INTER_SIGNAL_GAP_MS);
+            remote(DISPLAYLIGHT, 1);
+        }
+        return;
+    }
+
+    // Case 3: AC is already ON — inject only what changed
+    bool modeChanged = (next.mode != prev.mode);
+    bool tempChanged = (next.tempCelsius != prev.tempCelsius);
+    bool fanChanged = (next.fanIndex != prev.fanIndex);
+    bool exitingHighCool = (prev.highCool && !next.highCool);
+    bool sentOperatingFrame = false;
+
+    if (modeChanged || fanChanged || (next.mode == OP_MODE_COOL && tempChanged) || exitingHighCool) {
+        Serial.printf(
+            "[AC] Injecting operating update (mode=%u, temp=%uC, fan=%u)\n",
+            next.mode,
+            next.tempCelsius,
+            next.fanIndex
+        );
+        injectOperatingStateFrame(next);
+        sentOperatingFrame = true;
+    }
+
+    if (next.swing != prev.swing) {
+        if (sentOperatingFrame) delay(INTER_SIGNAL_GAP_MS);
+        Serial.printf("[AC] Injecting SWING=%u\n", next.swing);
+        remote(SWING, next.swing ? 1 : 0);
+        sentOperatingFrame = true;
+    }
+
+    if ((!prev.highCool && next.highCool) || forceHighCoolPulse) {
+        if (sentOperatingFrame) delay(INTER_SIGNAL_GAP_MS);
+        Serial.println(F("[AC] Injecting HIGHCOOL"));
+        remote(HIGHCOOL, 1);
+        sentOperatingFrame = true;
+    }
+
+    if ((next.light != prev.light) || forceLightToggle) {
+        if (sentOperatingFrame) delay(INTER_SIGNAL_GAP_MS);
+        Serial.println(F("[AC] Injecting DISPLAYLIGHT toggle"));
+        remote(DISPLAYLIGHT, 1);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// WebSocket Protocol Handling
+// ----------------------------------------------------------------------------
+
+static void sendAck(uint32_t version) {
+    JsonDocument doc;
+    doc["type"] = "ack";
+    doc["version"] = version;
+    String out;
+    serializeJson(doc, out);
+    webSocket.sendTXT(out);
+}
+
+static void sendHello() {
+    JsonDocument doc;
+    doc["type"] = "hello";
+    doc["deviceId"] = DEVICE_ID;
+    doc["firmwareVersion"] = FIRMWARE_VERSION;
+    doc["appliedVersion"] = localState.appliedVersion;
+    doc["rssi"] = WiFi.RSSI();
+    String out;
+    serializeJson(doc, out);
+    webSocket.sendTXT(out);
+}
+
+static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
+    uint32_t incomingVersion = doc["version"] | 0;
+    JsonObject stateObj = doc["state"];
+    if (incomingVersion == 0 || stateObj.isNull()) {
+        return;
+    }
+
+    PersistedACState target = localState;
+    target.appliedVersion = incomingVersion;
+    target.on = (stateObj["on"] | false) ? 1 : 0;
+    target.mode = parseOperatingMode(stateObj["mode"] | "cool");
+
+    int tempC = stateObj["temperature"] | 24;
+    if (tempC < 18) tempC = 18;
+    if (tempC > 30) tempC = 30;
+    target.tempCelsius = (uint8_t)tempC;
+
+    target.fanIndex = parseFanSpeedIndex(stateObj["fanSpeed"] | "high_key");
+
+    JsonObject toggles = stateObj["toggles"];
+    if (!toggles.isNull()) {
+        target.swing = (toggles["swing"] | false) ? 1 : 0;
+        target.highCool = (toggles["high_cool"] | false) ? 1 : 0;
+        target.light = (toggles["light"] | true) ? 1 : 0;
+    }
+
+    // Check if an explicit momentary toggle action was sent in `actions`
+    bool forceLight = false;
+    bool forceHighCool = false;
+    JsonArray actions = doc["actions"];
+    if (!actions.isNull()) {
+        for (JsonObject act : actions) {
+            const char* actType = act["type"] | "";
+            if (strcmp(actType, "toggle") == 0) {
+                const char* name = act["name"] | "";
+                if (strcmp(name, "light") == 0 && target.light == localState.light) {
+                    forceLight = true;
+                }
+                if (strcmp(name, "high_cool") == 0 && (act["value"] | false) && target.highCool == localState.highCool) {
+                    forceHighCool = true;
+                }
+            }
+        }
+    }
+
+    bool isWelcome = (strcmp(msgType, "welcome") == 0);
+    bool pendingSync = doc["pendingSync"] | false;
+
+    // On first boot with blank EEPROM and no un-ACKed command pending on server,
+    // adopt the server's baseline state silently without beeping the AC.
+    if (isWelcome && !hasPersistedState && !pendingSync) {
+        Serial.printf("[WS] Adopting baseline state v%u silently\n", incomingVersion);
+        localState = target;
+        hasPersistedState = true;
+        syncInjectorGlobalsFromState(localState);
+        savePersistedState(localState);
+        sendAck(incomingVersion);
+        return;
+    }
+
+    // Skip hardware injection if we already applied this exact version (e.g. 5-min WS rotation)
+    if (hasPersistedState && incomingVersion <= localState.appliedVersion && !forceLight && !forceHighCool) {
+        sendAck(localState.appliedVersion);
+        return;
+    }
+
+    Serial.printf("[WS] Applying state v%u (prev v%u)\n", incomingVersion, localState.appliedVersion);
+    applyHardwareTransition(localState, target, forceLight, forceHighCool);
+
+    localState = target;
+    hasPersistedState = true;
+    savePersistedState(localState);
+    sendAck(incomingVersion);
+}
+
+static void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
+    switch (type) {
+        case WStype_DISCONNECTED:
+            if (wsConnected) {
+                Serial.println(F("[WS] Disconnected — will reconnect"));
+                wsConnected = false;
+            }
+            break;
+
+        case WStype_CONNECTED:
+            wsConnected = true;
+            Serial.printf("[WS] Connected to %s%s\n", WS_HOST, WS_PATH);
+            sendHello();
+            break;
+
+        case WStype_TEXT: {
+            JsonDocument doc;
+            DeserializationError err = deserializeJson(doc, payload, length);
+            if (err) {
+                Serial.printf("[WS] JSON parse error: %s\n", err.c_str());
+                return;
+            }
+            const char* msgType = doc["type"] | "";
+            if (
+                strcmp(msgType, "welcome") == 0 ||
+                strcmp(msgType, "command") == 0 ||
+                strcmp(msgType, "sync") == 0
+            ) {
+                handleIncomingServerState(doc, msgType);
+            } else if (strcmp(msgType, "reconnect") == 0) {
+                Serial.println(F("[WS] Server requested graceful rotation"));
+            }
+            break;
+        }
+
+        default:
+            break;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Setup & Non-Blocking Loop
+// ----------------------------------------------------------------------------
+
+static void setupOTA() {
+    ArduinoOTA.setHostname(OTA_HOSTNAME);
+#ifdef OTA_PASSWORD
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+#endif
+
+    ArduinoOTA.onStart([]() {
+        Serial.println(F("[OTA] Update starting..."));
+    });
+    ArduinoOTA.onEnd([]() {
+        Serial.println(F("\n[OTA] Update complete"));
+    });
+    ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+        if (total > 0) {
+            Serial.printf("[OTA] Progress: %u%%\r", (progress * 100U) / total);
+        }
+    });
+    ArduinoOTA.onError([](ota_error_t error) {
+        Serial.printf("[OTA] Error[%u]\n", error);
+    });
+    ArduinoOTA.begin();
+}
+
+static void setupWebSocket() {
+    snprintf(
+        wsExtraHeaders,
+        sizeof(wsExtraHeaders),
+        "X-Device-Secret: %s\r\nX-Device-Id: %s",
+        DEVICE_SECRET_KEY,
+        DEVICE_ID
+    );
+
+    webSocket.setExtraHeaders(wsExtraHeaders);
+    webSocket.onEvent(onWebSocketEvent);
+    webSocket.setReconnectInterval(3000);
+    webSocket.enableHeartbeat(20000, 5000, 2);
+
+#if WS_USE_SSL
+    webSocket.beginSSL(WS_HOST, WS_PORT, WS_PATH);
+#else
+    webSocket.begin(WS_HOST, WS_PORT, WS_PATH);
+#endif
+}
+
+void setup() {
+    Serial.begin(115200);
+    Serial.println(F("\n[Boot] LG AC Remote v" FIRMWARE_VERSION));
+
+    // 1. Initialize AC injection pin & microsecond timing table
+    initACInjector();
+
+    // 2. Restore persisted AC state from EEPROM so reboots never reset temperature
+    initStateStore();
+    if (loadPersistedState(localState)) {
+        hasPersistedState = true;
+        syncInjectorGlobalsFromState(localState);
+        Serial.printf(
+            "[EEPROM] Restored v%u (on=%u, mode=%u, temp=%uC, fan=%u)\n",
+            localState.appliedVersion,
+            localState.on,
+            localState.mode,
+            localState.tempCelsius,
+            localState.fanIndex
+        );
+    } else {
+        memset(&localState, 0, sizeof(localState));
+        localState.tempCelsius = 24;
+        localState.fanIndex = HIGH_SPEED;
+        localState.light = 1;
+        syncInjectorGlobalsFromState(localState);
+        Serial.println(F("[EEPROM] No saved state yet; awaiting server sync"));
+    }
+
+    // 3. Connect to WiFi
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+    Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
+    unsigned long wifiStart = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - wifiStart) < 20000UL) {
+        delay(250);
+        Serial.print('.');
+    }
+    Serial.println();
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.print(F("[WiFi] Connected, IP: "));
+        Serial.println(WiFi.localIP());
+    } else {
+        Serial.println(F("[WiFi] Initial connect timed out; continuing auto-reconnect in background"));
+    }
+
+    // 4. Start ArduinoOTA & WebSocket client
+    setupOTA();
+    setupWebSocket();
+}
+
+void loop() {
+    ArduinoOTA.handle();
+    webSocket.loop();
+
+    // Non-blocking WiFi recovery check every 15 seconds
+    unsigned long now = millis();
+    if (now - lastWifiCheckMs >= 15000UL) {
+        lastWifiCheckMs = now;
+        if (WiFi.status() != WL_CONNECTED) {
+            Serial.println(F("[WiFi] Reconnecting..."));
+            WiFi.reconnect();
+        }
+    }
+}

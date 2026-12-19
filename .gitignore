@@ -1,3 +1,21 @@
-node_modules
+# Dependencies & build output
+node_modules/
+dist/
+.vercel/
+
+# Environment variables
 .env
-.vercel
+.env.*
+!.env.example
+
+# Local development data fallback
+.data/
+
+# Firmware local secrets (keep config.example.h tracked)
+firmware/LG_ACRemote/config.h
+
+# OS & editor files
+.DS_Store
+*.swp
+*.swo
+Thumbs.db
