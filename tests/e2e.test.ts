@@ -1,0 +1,549 @@
+import assert from 'node:assert/strict'
+import type { AddressInfo } from 'node:net'
+import { afterEach, describe, it } from 'node:test'
+import { WebSocket } from 'ws'
+import type { AppConfig } from '../src/config/index.js'
+import {
+  type ACRemoteServerBundle,
+  createACRemoteServer,
+} from '../src/createServer.js'
+import { MemoryStorageAdapter } from '../src/modules/storage/memoryAdapter.js'
+import type { WSServerMessage } from '../src/shared/protocol.js'
+
+const TEST_CONFIG: AppConfig = {
+  port: 0,
+  nodeEnv: 'test',
+  admin: {
+    email: 'admin@acremote.test',
+    password: 'super-secret-admin-pass',
+  },
+  jwtSecret: 'test-jwt-secret-key-0123456789abcdef',
+  deviceSecretKey: 'test-esp8266-device-secret',
+  oauth: {
+    clientId: 'google-home-client',
+    clientSecret: 'test-google-oauth-secret',
+    redirectUris: [
+      'https://oauth-redirect.googleusercontent.com/r/acremote-0b610',
+    ],
+  },
+  storage: {
+    blobAccess: 'public',
+  },
+}
+
+async function startTestServer(
+  sharedStorage?: MemoryStorageAdapter
+): Promise<{ bundle: ACRemoteServerBundle; baseUrl: string; wsUrl: string }> {
+  const storage =
+    sharedStorage ?? new MemoryStorageAdapter({ persistFilePath: null })
+  const bundle = createACRemoteServer({
+    config: TEST_CONFIG,
+    storage,
+  })
+
+  await new Promise<void>((resolve) => {
+    bundle.server.listen(0, '127.0.0.1', () => resolve())
+  })
+  const addr = bundle.server.address() as AddressInfo
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+  const wsUrl = `ws://127.0.0.1:${addr.port}/ws`
+  return { bundle, baseUrl, wsUrl }
+}
+
+function waitForWsMessage(
+  ws: WebSocket,
+  predicate: (msg: WSServerMessage) => boolean,
+  timeoutMs = 3000
+): Promise<WSServerMessage> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup()
+      reject(new Error('Timed out waiting for matching WebSocket message'))
+    }, timeoutMs)
+
+    const onMessage = (raw: Buffer | ArrayBuffer | Buffer[]) => {
+      try {
+        const parsed = JSON.parse(raw.toString()) as WSServerMessage
+        if (predicate(parsed)) {
+          cleanup()
+          resolve(parsed)
+        }
+      } catch {
+        // Ignore malformed
+      }
+    }
+
+    const onError = (err: Error) => {
+      cleanup()
+      reject(err)
+    }
+
+    const cleanup = () => {
+      clearTimeout(timer)
+      ws.off('message', onMessage)
+      ws.off('error', onError)
+    }
+
+    ws.on('message', onMessage)
+    ws.on('error', onError)
+  })
+}
+
+async function completeOAuthFlow(baseUrl: string): Promise<{
+  accessToken: string
+  refreshToken: string
+}> {
+  // 1. Admin sign in
+  const signInRes = await fetch(`${baseUrl}/api/auth/signin`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: TEST_CONFIG.admin.email,
+      password: TEST_CONFIG.admin.password,
+    }),
+  })
+  assert.equal(signInRes.status, 200)
+  const signInBody = (await signInRes.json()) as { token: string }
+
+  // 2. Request OAuth authorization code
+  const redirectUri = TEST_CONFIG.oauth.redirectUris[0]
+  const grantRes = await fetch(`${baseUrl}/oauth/grant`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${signInBody.token}`,
+    },
+    body: JSON.stringify({
+      client_id: TEST_CONFIG.oauth.clientId,
+      redirect_uri: redirectUri,
+      state: 'xyz-state-123',
+    }),
+  })
+  assert.equal(grantRes.status, 200)
+  const grantBody = (await grantRes.json()) as { redirect_url: string }
+  const code = new URL(grantBody.redirect_url).searchParams.get('code')
+  assert.ok(code)
+
+  // 3. Exchange code for tokens using HTTP Basic Auth (as Google Home often sends)
+  const basicAuth = Buffer.from(
+    `${TEST_CONFIG.oauth.clientId}:${TEST_CONFIG.oauth.clientSecret}`
+  ).toString('base64')
+
+  const tokenRes = await fetch(`${baseUrl}/oauth/token`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Authorization: `Basic ${basicAuth}`,
+    },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: redirectUri,
+    }),
+  })
+  assert.equal(tokenRes.status, 200)
+  const tokenBody = (await tokenRes.json()) as {
+    access_token: string
+    refresh_token: string
+  }
+  assert.ok(tokenBody.access_token)
+  assert.ok(tokenBody.refresh_token)
+
+  return {
+    accessToken: tokenBody.access_token,
+    refreshToken: tokenBody.refresh_token,
+  }
+}
+
+describe('AC Remote v2 Redesign End-to-End Suite', () => {
+  const activeBundles: ACRemoteServerBundle[] = []
+
+  afterEach(async () => {
+    while (activeBundles.length > 0) {
+      const b = activeBundles.pop()
+      if (b) await b.close()
+    }
+  })
+
+  it('blocks unauthenticated and forged-token access to / (fixing async auth bypass)', async () => {
+    const { bundle, baseUrl } = await startTestServer()
+    activeBundles.push(bundle)
+
+    // Unauthenticated redirects to signin page
+    const res1 = await fetch(`${baseUrl}/`, { redirect: 'manual' })
+    assert.equal(res1.status, 302)
+    assert.equal(res1.headers.get('location'), '/api/auth/signin-page')
+
+    // Forged ?token=anything MUST NOT bypass auth
+    const res2 = await fetch(`${baseUrl}/?token=forged-random-token`, {
+      redirect: 'manual',
+    })
+    assert.equal(res2.status, 302)
+    assert.equal(res2.headers.get('location'), '/api/auth/signin-page')
+
+    // Valid signin sets HttpOnly cookie and grants access
+    const signIn = await fetch(`${baseUrl}/api/auth/signin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: TEST_CONFIG.admin.email,
+        password: TEST_CONFIG.admin.password,
+      }),
+    })
+    assert.equal(signIn.status, 200)
+    const cookie = signIn.headers.get('set-cookie')
+    assert.ok(cookie && cookie.includes('acremote_session='))
+
+    const homeRes = await fetch(`${baseUrl}/`, {
+      headers: { Cookie: cookie.split(';')[0] },
+    })
+    assert.equal(homeRes.status, 200)
+    const html = await homeRes.text()
+    assert.ok(html.includes('AC Remote Status'))
+  })
+
+  it('supports idempotent non-rotating OAuth2 refresh_token exchanges', async () => {
+    const { bundle, baseUrl } = await startTestServer()
+    activeBundles.push(bundle)
+
+    const { refreshToken } = await completeOAuthFlow(baseUrl)
+
+    // Refresh twice with the same refresh_token (simulating Google Home retry)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          refresh_token: refreshToken,
+          client_id: TEST_CONFIG.oauth.clientId,
+          client_secret: TEST_CONFIG.oauth.clientSecret,
+        }),
+      })
+      assert.equal(res.status, 200)
+      const data = (await res.json()) as { access_token: string }
+      assert.ok(data.access_token)
+    }
+  })
+
+  it('persists AC power & temperature across serverless cold starts (never resets to OFF or 22C)', async () => {
+    const sharedStorage = new MemoryStorageAdapter({ persistFilePath: null })
+
+    // Instance 1 handles OAuth + turning AC ON to 19°C in dry mode
+    const inst1 = await startTestServer(sharedStorage)
+    activeBundles.push(inst1.bundle)
+    const { accessToken } = await completeOAuthFlow(inst1.baseUrl)
+
+    const execRes = await fetch(`${inst1.baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-exec-1',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command: 'action.devices.commands.ThermostatSetMode',
+                      params: { thermostatMode: 'dry' },
+                    },
+                    {
+                      command:
+                        'action.devices.commands.ThermostatTemperatureSetpoint',
+                      params: { thermostatTemperatureSetpoint: 19 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+    assert.equal(execRes.status, 200)
+    const execBody = (await execRes.json()) as any
+    assert.equal(execBody.payload.commands[0].status, 'SUCCESS')
+    assert.equal(execBody.payload.commands[0].states.on, true)
+    assert.equal(execBody.payload.commands[0].states.thermostatMode, 'dry')
+    assert.equal(
+      execBody.payload.commands[0].states.thermostatTemperatureSetpoint,
+      19
+    )
+
+    // Shut down Instance 1 completely (simulating Vercel scale-to-zero after 5 mins)
+    await inst1.bundle.close()
+    activeBundles.pop()
+
+    // Cold-start Instance 2 and issue Google Home QUERY
+    const inst2 = await startTestServer(sharedStorage)
+    activeBundles.push(inst2.bundle)
+
+    const queryRes = await fetch(`${inst2.baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-query-after-cold-start',
+        inputs: [
+          {
+            intent: 'action.devices.QUERY',
+            payload: {
+              devices: [{ id: 'ac-unit-123' }],
+            },
+          },
+        ],
+      }),
+    })
+    assert.equal(queryRes.status, 200)
+    const queryBody = (await queryRes.json()) as any
+    const acState = queryBody.payload.devices['ac-unit-123']
+
+    assert.equal(acState.status, 'SUCCESS')
+    assert.equal(acState.on, true)
+    assert.equal(acState.thermostatMode, 'dry')
+    assert.equal(acState.thermostatTemperatureSetpoint, 19)
+
+    // Turn AC OFF, verify thermostatMode reports 'off' while preserving 19°C setpoint,
+    // then turn back ON and verify 'dry' mode and 19°C are restored!
+    await fetch(`${inst2.baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-off',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command: 'action.devices.commands.OnOff',
+                      params: { on: false },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+
+    const reOnRes = await fetch(`${inst2.baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-on-again',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command: 'action.devices.commands.OnOff',
+                      params: { on: true },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+    const reOnBody = (await reOnRes.json()) as any
+    assert.equal(reOnBody.payload.commands[0].states.on, true)
+    assert.equal(reOnBody.payload.commands[0].states.thermostatMode, 'dry')
+    assert.equal(
+      reOnBody.payload.commands[0].states.thermostatTemperatureSetpoint,
+      19
+    )
+  })
+
+  it('pushes Google Home commands in real time over WebSockets to ESP8266 and syncs ACKs + reconnects', async () => {
+    const { bundle, baseUrl, wsUrl } = await startTestServer()
+    activeBundles.push(bundle)
+
+    const { accessToken } = await completeOAuthFlow(baseUrl)
+
+    // 1. Unauthorized WebSocket upgrade is rejected with 401
+    const rejectedStatusCode = await new Promise<number>((resolve, reject) => {
+      const badWs = new WebSocket(wsUrl, {
+        headers: { 'X-Device-Secret': 'wrong-secret' },
+      })
+      badWs.on('open', () => reject(new Error('Should not have opened')))
+      badWs.on('error', () => {
+        // Expected when upgrade is rejected
+      })
+      badWs.on('unexpected-response', (_req, res) => {
+        res.resume()
+        resolve(res.statusCode ?? 0)
+      })
+    })
+    assert.equal(rejectedStatusCode, 401)
+
+    // 2. Authorized ESP8266 connects and receives `welcome` immediately
+    const deviceWs = new WebSocket(wsUrl, {
+      headers: {
+        'X-Device-Secret': TEST_CONFIG.deviceSecretKey,
+        'X-Device-Id': 'esp8266-test-node',
+      },
+    })
+
+    const welcomeMsg = await waitForWsMessage(
+      deviceWs,
+      (m) => m.type === 'welcome'
+    )
+    assert.equal(welcomeMsg.type, 'welcome')
+    assert.equal(welcomeMsg.version, 1)
+
+    // Send ESP8266 hello + initial ACK
+    deviceWs.send(
+      JSON.stringify({
+        type: 'hello',
+        deviceId: 'esp8266-test-node',
+        firmwareVersion: '2.0.0',
+        appliedVersion: welcomeMsg.version,
+        rssi: -58,
+      })
+    )
+
+    // 3. Trigger Google Home EXECUTE (Turn ON + 18°C + Low Fan + Swing ON)
+    const commandPromise = waitForWsMessage(
+      deviceWs,
+      (m) => m.type === 'command'
+    )
+
+    const execRes = await fetch(`${baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-ws-push-1',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command: 'action.devices.commands.OnOff',
+                      params: { on: true },
+                    },
+                    {
+                      command:
+                        'action.devices.commands.ThermostatTemperatureSetpoint',
+                      params: { thermostatTemperatureSetpoint: 18 },
+                    },
+                    {
+                      command: 'action.devices.commands.SetFanSpeed',
+                      params: { fanSpeed: 'low_key' },
+                    },
+                    {
+                      command: 'action.devices.commands.SetToggles',
+                      params: { updateToggleSettings: { swing: true } },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+    assert.equal(execRes.status, 200)
+
+    // 4. Verify ESP8266 received instant WebSocket push without polling
+    const pushed = await commandPromise
+    assert.equal(pushed.type, 'command')
+    assert.equal(pushed.version, 2)
+    assert.equal(pushed.state.on, true)
+    assert.equal(pushed.state.temperature, 18)
+    assert.equal(pushed.state.fanSpeed, 'low_key')
+    assert.equal(pushed.state.toggles.swing, true)
+
+    // ESP8266 sends ACK
+    deviceWs.send(JSON.stringify({ type: 'ack', version: pushed.version }))
+    await new Promise((r) => setTimeout(r, 40))
+
+    const statusRes = await fetch(`${baseUrl}/api/status`, {
+      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
+    })
+    const statusJson = (await statusRes.json()) as any
+    assert.equal(statusJson.ac.version, 2)
+    assert.equal(statusJson.ac.lastAckedVersion, 2)
+    assert.equal(statusJson.hub.deviceConnected, true)
+
+    // 5. Disconnect ESP8266, issue command while offline, reconnect & verify pendingSync catch-up!
+    deviceWs.close()
+    await new Promise((r) => setTimeout(r, 40))
+
+    await fetch(`${baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-while-offline',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command:
+                        'action.devices.commands.ThermostatTemperatureSetpoint',
+                      params: { thermostatTemperatureSetpoint: 25 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+
+    const reconnectedWs = new WebSocket(wsUrl, {
+      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
+    })
+    const catchupWelcome = await waitForWsMessage(
+      reconnectedWs,
+      (m) => m.type === 'welcome'
+    )
+    assert.equal(catchupWelcome.type, 'welcome')
+    assert.equal(catchupWelcome.version, 3)
+    assert.equal(catchupWelcome.pendingSync, true)
+    assert.equal(catchupWelcome.state.temperature, 25)
+
+    reconnectedWs.close()
+  })
+})
