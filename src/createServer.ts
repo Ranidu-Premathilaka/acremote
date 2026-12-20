@@ -11,8 +11,10 @@ import { createFulfillmentRoutes } from './modules/google-home/fulfillmentRoutes
 import { createOAuthRoutes } from './modules/oauth/oauthRoutes.js'
 import { OAuthService } from './modules/oauth/oauthService.js'
 import {
+  createStateEventBus,
   createStorageAdapter,
   type KVStorageAdapter,
+  type StateEventBus,
 } from './modules/storage/index.js'
 import { DeviceHub } from './modules/ws-hub/deviceHub.js'
 
@@ -24,6 +26,7 @@ export interface ACRemoteServerBundle {
   server: http.Server
   config: AppConfig
   storage: KVStorageAdapter
+  eventBus: StateEventBus
   authService: AuthService
   oauthService: OAuthService
   stateService: ACStateService
@@ -35,15 +38,17 @@ export function createACRemoteServer(options?: {
   app?: Express
   config?: AppConfig
   storage?: KVStorageAdapter
+  eventBus?: StateEventBus
 }): ACRemoteServerBundle {
   const app = options?.app ?? express()
   const config = options?.config ?? getConfig()
   const storage = options?.storage ?? createStorageAdapter(config)
+  const eventBus = options?.eventBus ?? createStateEventBus(config)
 
   const authService = new AuthService(config)
   const oauthService = new OAuthService(config, storage)
   const stateService = new ACStateService(storage)
-  const deviceHub = new DeviceHub(authService, stateService)
+  const deviceHub = new DeviceHub(authService, stateService, eventBus)
 
   app.disable('x-powered-by')
   app.use(express.json({ limit: '64kb' }))
@@ -77,6 +82,8 @@ export function createACRemoteServer(options?: {
 
   const close = async (): Promise<void> => {
     await deviceHub.close()
+    await eventBus.close()
+    await storage.close?.()
     if (server.listening) {
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()))
@@ -89,6 +96,7 @@ export function createACRemoteServer(options?: {
     server,
     config,
     storage,
+    eventBus,
     authService,
     oauthService,
     stateService,

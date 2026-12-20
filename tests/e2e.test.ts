@@ -8,6 +8,12 @@ import {
   createACRemoteServer,
 } from '../src/createServer.js'
 import { MemoryStorageAdapter } from '../src/modules/storage/memoryAdapter.js'
+import { TieredStorageAdapter } from '../src/modules/storage/tieredAdapter.js'
+import type {
+  KVStorageAdapter,
+  StateEventBus,
+  StatePubSubEvent,
+} from '../src/modules/storage/types.js'
 import type { WSServerMessage } from '../src/shared/protocol.js'
 
 const TEST_CONFIG: AppConfig = {
@@ -23,7 +29,7 @@ const TEST_CONFIG: AppConfig = {
     clientId: 'google-home-client',
     clientSecret: 'test-google-oauth-secret',
     redirectUris: [
-      'https://oauth-redirect.googleusercontent.com/r/acremote-0b610',
+      'https://oauth-redirect.googleusercontent.com/r/test-project-id',
     ],
   },
   storage: {
@@ -32,13 +38,15 @@ const TEST_CONFIG: AppConfig = {
 }
 
 async function startTestServer(
-  sharedStorage?: MemoryStorageAdapter
+  sharedStorage?: KVStorageAdapter,
+  sharedEventBus?: StateEventBus
 ): Promise<{ bundle: ACRemoteServerBundle; baseUrl: string; wsUrl: string }> {
   const storage =
     sharedStorage ?? new MemoryStorageAdapter({ persistFilePath: null })
   const bundle = createACRemoteServer({
     config: TEST_CONFIG,
     storage,
+    ...(sharedEventBus ? { eventBus: sharedEventBus } : {}),
   })
 
   await new Promise<void>((resolve) => {
@@ -545,5 +553,271 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
     assert.equal(catchupWelcome.state.temperature, 25)
 
     reconnectedWs.close()
+  })
+
+  it('snaps Google Home ±0.5°C dial steps to full ±1°C integers in both directions', async () => {
+    const { bundle, baseUrl } = await startTestServer()
+    activeBundles.push(bundle)
+
+    const { accessToken } = await completeOAuthFlow(baseUrl)
+
+    // Default starts at 24°C. Single '-' tap in Google Home app sends 23.5 -> should snap down to 23°C!
+    const downRes = await fetch(`${baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-half-step-down',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command:
+                        'action.devices.commands.ThermostatTemperatureSetpoint',
+                      params: { thermostatTemperatureSetpoint: 23.5 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+    const downBody = (await downRes.json()) as any
+    assert.equal(
+      downBody.payload.commands[0].states.thermostatTemperatureSetpoint,
+      23
+    )
+
+    // From 23°C, single '+' tap in Google Home app sends 23.5 -> should snap up to 24°C!
+    const upRes = await fetch(`${baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-half-step-up',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command:
+                        'action.devices.commands.ThermostatTemperatureSetpoint',
+                      params: { thermostatTemperatureSetpoint: 23.5 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+    const upBody = (await upRes.json()) as any
+    assert.equal(
+      upBody.payload.commands[0].states.thermostatTemperatureSetpoint,
+      24
+    )
+  })
+
+  it('recovers AC state & OAuth refresh grants from durable Blob when RAM-only Redis wipes, and re-warms Redis', async () => {
+    let fastL1 = new MemoryStorageAdapter({ persistFilePath: null })
+    const durableL2 = new MemoryStorageAdapter({ persistFilePath: null })
+    let tiered = new TieredStorageAdapter(fastL1, durableL2, 'redis+blob')
+
+    const inst1 = await startTestServer(tiered)
+    activeBundles.push(inst1.bundle)
+
+    const { accessToken, refreshToken } = await completeOAuthFlow(inst1.baseUrl)
+
+    // Turn AC ON to 21°C via Google Home
+    const execRes = await fetch(`${inst1.baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-tiered-write',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command: 'action.devices.commands.OnOff',
+                      params: { on: true },
+                    },
+                    {
+                      command:
+                        'action.devices.commands.ThermostatTemperatureSetpoint',
+                      params: { thermostatTemperatureSetpoint: 21 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+    assert.equal(execRes.status, 200)
+
+    // Ensure background L2 Blob writes completed before closing
+    await tiered.flushPendingWrites()
+    await inst1.bundle.close()
+    activeBundles.pop()
+
+    // Simulate RAM-only Redis Cloud restarting and losing 100% of its keys!
+    fastL1 = new MemoryStorageAdapter({ persistFilePath: null })
+    assert.equal(await fastL1.get('state:ac-unit-123'), null)
+
+    tiered = new TieredStorageAdapter(fastL1, durableL2, 'redis+blob')
+    const inst2 = await startTestServer(tiered)
+    activeBundles.push(inst2.bundle)
+
+    // 1. OAuth refresh token STILL works via Read-Through from durable L2 Blob!
+    const refreshRes = await fetch(`${inst2.baseUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: TEST_CONFIG.oauth.clientId,
+        client_secret: TEST_CONFIG.oauth.clientSecret,
+      }),
+    })
+    assert.equal(refreshRes.status, 200)
+    const { access_token: newAccessToken } = (await refreshRes.json()) as {
+      access_token: string
+    }
+
+    // 2. AC State STILL reports ON at 21°C via Read-Through from durable L2 Blob!
+    const queryRes = await fetch(`${inst2.baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${newAccessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-tiered-read-after-wipe',
+        inputs: [
+          {
+            intent: 'action.devices.QUERY',
+            payload: { devices: [{ id: 'ac-unit-123' }] },
+          },
+        ],
+      }),
+    })
+    assert.equal(queryRes.status, 200)
+    const queryBody = (await queryRes.json()) as any
+    assert.equal(queryBody.payload.devices['ac-unit-123'].on, true)
+    assert.equal(
+      queryBody.payload.devices['ac-unit-123'].thermostatTemperatureSetpoint,
+      21
+    )
+
+    // 3. Verify L1 Redis was automatically re-warmed in the background!
+    await tiered.flushPendingWrites()
+    const rewarmed = await fastL1.get<any>('state:ac-unit-123')
+    assert.ok(rewarmed)
+    assert.equal(rewarmed.state.temperature, 21)
+  })
+
+  it('delivers commands across separate serverless instances immediately via Pub/Sub with zero polling', async () => {
+    const sharedStorage = new MemoryStorageAdapter({ persistFilePath: null })
+
+    // Shared in-memory Pub/Sub bus simulating Redis SUBSCRIBE / PUBLISH across two instances
+    const subscribers = new Set<(ev: StatePubSubEvent) => void>()
+    const createInstanceBus = (): StateEventBus => ({
+      isRealtime: true,
+      async publish(event: StatePubSubEvent) {
+        for (const sub of subscribers) {
+          sub(event)
+        }
+      },
+      subscribe(handler: (ev: StatePubSubEvent) => void) {
+        subscribers.add(handler)
+        return () => subscribers.delete(handler)
+      },
+      async close() {},
+    })
+
+    // Instance A holds the ESP8266 WebSocket connection
+    const instA = await startTestServer(sharedStorage, createInstanceBus())
+    activeBundles.push(instA.bundle)
+
+    // Instance B receives the Google Home HTTP webhook
+    const instB = await startTestServer(sharedStorage, createInstanceBus())
+    activeBundles.push(instB.bundle)
+
+    const { accessToken } = await completeOAuthFlow(instB.baseUrl)
+
+    const deviceWs = new WebSocket(instA.wsUrl, {
+      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
+    })
+    await waitForWsMessage(deviceWs, (m) => m.type === 'welcome')
+
+    // Send EXECUTE to Instance B while ESP8266 is connected to Instance A!
+    const cmdPromise = waitForWsMessage(deviceWs, (m) => m.type === 'command')
+
+    const execRes = await fetch(`${instB.baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-cross-instance-pubsub',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command: 'action.devices.commands.OnOff',
+                      params: { on: true },
+                    },
+                    {
+                      command:
+                        'action.devices.commands.ThermostatTemperatureSetpoint',
+                      params: { thermostatTemperatureSetpoint: 20 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+    assert.equal(execRes.status, 200)
+
+    const pushed = await cmdPromise
+    assert.equal(pushed.type, 'command')
+    assert.equal(pushed.state.on, true)
+    assert.equal(pushed.state.temperature, 20)
+
+    deviceWs.close()
   })
 })

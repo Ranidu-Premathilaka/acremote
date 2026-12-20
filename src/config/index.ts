@@ -41,16 +41,11 @@ function loadLocalEnvFiles(): void {
 loadLocalEnvFiles()
 
 function parseRedirectUris(raw: string | undefined): string[] {
-  const defaults = [
-    'https://oauth-redirect.googleusercontent.com/r/acremote-0b610',
-    'https://oauth-redirect-sandbox.googleusercontent.com/r/acremote-0b610',
-  ]
-  if (!raw || !raw.trim()) return defaults
-  const parsed = raw
+  if (!raw || !raw.trim()) return []
+  return raw
     .split(',')
     .map((u) => u.trim())
     .filter(Boolean)
-  return parsed.length > 0 ? parsed : defaults
 }
 
 export interface AppConfig {
@@ -68,6 +63,7 @@ export interface AppConfig {
     redirectUris: string[]
   }
   storage: {
+    redisUrl?: string
     upstashUrl?: string
     upstashToken?: string
     blobToken?: string
@@ -98,6 +94,7 @@ export function getConfig(): AppConfig {
       redirectUris: parseRedirectUris(process.env.OAUTH_REDIRECT_URIS),
     },
     storage: {
+      redisUrl: process.env.REDIS_URL || process.env.KV_URL,
       upstashUrl:
         process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL,
       upstashToken:

@@ -66,7 +66,9 @@ export function createDashboardRoutes(deps: {
       return
     }
 
-    const record = await deps.stateService.getRecord()
+    const record = deps.deviceHub.enrichRecordWithLivePresence(
+      await deps.stateService.getRecord()
+    )
     const hub = deps.deviceHub.getDiagnostics()
 
     res.json({
@@ -84,7 +86,9 @@ export function createDashboardRoutes(deps: {
     '/',
     deps.authService.requireAdminPage,
     async (req: Request, res: Response) => {
-      const record = await deps.stateService.getRecord()
+      const record = deps.deviceHub.enrichRecordWithLivePresence(
+        await deps.stateService.getRecord()
+      )
       const hub = deps.deviceHub.getDiagnostics()
       const proto =
         req.headers['x-forwarded-proto'] === 'https' || req.secure
