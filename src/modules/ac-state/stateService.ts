@@ -277,8 +277,17 @@ export class ACStateService {
    * Record that the ESP8266 confirmed injecting a given state version.
    * Skips storage reads/writes completely if this version was already ACKed
    * (e.g. during routine 5-minute WebSocket rotations).
+   *
+   * If the device reports an EEPROM `appliedVersion` higher than the server's
+   * current version (e.g. after Redis/Blob storage was reset), fast-forwards
+   * the server's monotonic version above the device's EEPROM version so future
+   * commands are never silently skipped or stuck in Pending ACK.
    */
   async acknowledgeVersion(version: number): Promise<ACStateRecord | null> {
+    if (!Number.isSafeInteger(version) || version <= 0 || version > 1_000_000_000) {
+      return this.cachedRecord
+    }
+
     if (
       this.cachedRecord &&
       version <= this.cachedRecord.lastAckedVersion &&
@@ -289,6 +298,26 @@ export class ACStateService {
 
     return this.serialize(async () => {
       const current = await this.getRecord()
+      const now = new Date().toISOString()
+
+      // Device EEPROM version is ahead of a freshly reset server DB:
+      // fast-forward server version so monotonic version checks stay in lockstep.
+      if (version > current.version) {
+        const hasPendingUserCommand =
+          current.version > current.lastAckedVersion && current.version > 1
+
+        const updated: ACStateRecord = {
+          ...current,
+          version: hasPendingUserCommand ? version + 1 : version,
+          lastAckedVersion: version,
+          lastAckedAt: now,
+          lastDeviceSeenAt: now,
+        }
+        await this.storage.set(STATE_STORAGE_KEY, updated)
+        this.cachedRecord = updated
+        return updated
+      }
+
       const acked = Math.max(
         current.lastAckedVersion,
         Math.min(version, current.version)
@@ -298,7 +327,6 @@ export class ACStateService {
         return current
       }
 
-      const now = new Date().toISOString()
       const updated: ACStateRecord = {
         ...current,
         lastAckedVersion: acked,

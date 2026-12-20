@@ -246,6 +246,7 @@ static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
     }
 
     bool isWelcome = (strcmp(msgType, "welcome") == 0);
+    bool isCommand = (strcmp(msgType, "command") == 0);
     bool pendingSync = doc["pendingSync"] | false;
 
     // On first boot with blank EEPROM and no un-ACKed command pending on server,
@@ -261,7 +262,7 @@ static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
     }
 
     // Skip hardware injection only if we already applied this exact version
-    // (Allow re-sync if server DB was reset to a lower version while pendingSync is true)
+    // (Allow re-sync if server DB was reset to a lower version while pendingSync or live command)
     if (
         hasPersistedState &&
         incomingVersion == localState.appliedVersion &&
@@ -275,6 +276,7 @@ static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
         hasPersistedState &&
         incomingVersion < localState.appliedVersion &&
         !pendingSync &&
+        !isCommand &&
         !forceLight &&
         !forceHighCool
     ) {

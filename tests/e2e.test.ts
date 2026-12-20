@@ -829,4 +829,87 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
 
     deviceWs.close()
   })
+
+  it('fast-forwards server version after DB wipe when ESP8266 reports higher EEPROM appliedVersion', async () => {
+    const { bundle, baseUrl, wsUrl } = await startTestServer()
+    activeBundles.push(bundle)
+
+    const { accessToken } = await completeOAuthFlow(baseUrl)
+
+    // ESP8266 connects to a freshly wiped server (v1) while its EEPROM still has appliedVersion = 42
+    const deviceWs = new WebSocket(wsUrl, {
+      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
+    })
+    await waitForWsMessage(deviceWs, (m) => m.type === 'welcome')
+
+    deviceWs.send(
+      JSON.stringify({
+        type: 'hello',
+        deviceId: 'esp8266-ac',
+        firmwareVersion: '2.0.1',
+        appliedVersion: 42,
+        rssi: -55,
+      })
+    )
+
+    // Wait briefly for hello reconciliation to persist v42
+    await new Promise((r) => setTimeout(r, 50))
+
+    // Next Google Home command must bump to v43 (> 42) and deliver immediately!
+    const cmdPromise = waitForWsMessage(deviceWs, (m) => m.type === 'command')
+
+    const execRes = await fetch(`${baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-after-db-wipe',
+        inputs: [
+          {
+            intent: 'action.devices.EXECUTE',
+            payload: {
+              commands: [
+                {
+                  devices: [{ id: 'ac-unit-123' }],
+                  execution: [
+                    {
+                      command: 'action.devices.commands.OnOff',
+                      params: { on: true },
+                    },
+                    {
+                      command:
+                        'action.devices.commands.ThermostatTemperatureSetpoint',
+                      params: { thermostatTemperatureSetpoint: 22 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })
+    assert.equal(execRes.status, 200)
+
+    const pushed = await cmdPromise
+    assert.equal(pushed.type, 'command')
+    assert.equal(pushed.version, 43)
+    assert.equal(pushed.state.on, true)
+    assert.equal(pushed.state.temperature, 22)
+
+    // Device ACKs v43 -> status must show v43 ACKed (not stuck on Pending ACK!)
+    deviceWs.send(JSON.stringify({ type: 'ack', version: 43 }))
+    await new Promise((r) => setTimeout(r, 50))
+
+    const statusRes = await fetch(`${baseUrl}/api/status`, {
+      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
+    })
+    const statusBody = (await statusRes.json()) as any
+    assert.equal(statusBody.ac.version, 43)
+    assert.equal(statusBody.ac.lastAckedVersion, 43)
+
+    deviceWs.close()
+  })
 })

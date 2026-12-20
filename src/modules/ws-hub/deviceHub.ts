@@ -339,14 +339,26 @@ export class DeviceHub implements CommandPublisher {
         }
         let updated: ACStateRecord | null = null
         if (typeof msg.appliedVersion === 'number' && msg.appliedVersion > 0) {
-          tracked.lastAckedVersion = Math.max(
-            tracked.lastAckedVersion,
-            msg.appliedVersion
-          )
           updated = await this.stateService.acknowledgeVersion(
             msg.appliedVersion
           )
-          if (updated) this.trackLatestRecord(updated)
+          if (updated) {
+            tracked.lastAckedVersion = Math.max(
+              tracked.lastAckedVersion,
+              updated.lastAckedVersion
+            )
+            this.trackLatestRecord(updated)
+            if (updated.version > updated.lastAckedVersion) {
+              tracked.lastSentVersion = updated.version
+              tracked.lastSentAtMs = Date.now()
+              tracked.sendInWsContext({
+                type: 'sync',
+                serverTime: new Date().toISOString(),
+                version: updated.version,
+                state: updated.state,
+              })
+            }
+          }
         }
         await this.broadcastAdminStatus(updated ?? undefined)
         break
@@ -354,18 +366,30 @@ export class DeviceHub implements CommandPublisher {
 
       case 'ack': {
         if (typeof msg.version === 'number' && Number.isFinite(msg.version)) {
-          tracked.lastSentVersion = Math.max(
-            tracked.lastSentVersion,
-            msg.version
-          )
-          tracked.lastAckedVersion = Math.max(
-            tracked.lastAckedVersion,
-            msg.version
-          )
           const updated = await this.stateService.acknowledgeVersion(
             msg.version
           )
-          if (updated) this.trackLatestRecord(updated)
+          if (updated) {
+            tracked.lastAckedVersion = Math.max(
+              tracked.lastAckedVersion,
+              updated.lastAckedVersion
+            )
+            tracked.lastSentVersion = Math.max(
+              tracked.lastSentVersion,
+              updated.lastAckedVersion
+            )
+            this.trackLatestRecord(updated)
+            if (updated.version > updated.lastAckedVersion) {
+              tracked.lastSentVersion = updated.version
+              tracked.lastSentAtMs = Date.now()
+              tracked.sendInWsContext({
+                type: 'sync',
+                serverTime: new Date().toISOString(),
+                version: updated.version,
+                state: updated.state,
+              })
+            }
+          }
           metric('ws.device_acks', 1)
           await this.broadcastAdminStatus(updated ?? undefined)
         }
@@ -513,7 +537,7 @@ export class DeviceHub implements CommandPublisher {
     for (const dev of this.devices) {
       if (
         dev.ws.readyState === WebSocket.OPEN &&
-        record.version > dev.lastAckedVersion
+        (record.version > dev.lastAckedVersion || actions.length > 0)
       ) {
         dev.lastSentVersion = record.version
         dev.lastSentAtMs = Date.now()
