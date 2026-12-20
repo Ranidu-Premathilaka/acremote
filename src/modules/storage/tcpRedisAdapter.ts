@@ -1,6 +1,7 @@
 import { Redis, type RedisOptions } from 'ioredis'
 import type {
   KVStorageAdapter,
+  PubSubDiagnostics,
   StateEventBus,
   StatePubSubEvent,
 } from './types.js'
@@ -17,7 +18,7 @@ const SUBSCRIBER_IDLE_GRACE_MS = 5_000
 const sharedCommandClients = new Map<string, Redis>()
 let sigtermRegistered = false
 
-function buildRedisOptions(url: string): RedisOptions {
+function buildCommandOptions(url: string): RedisOptions {
   const isTls = url.startsWith('rediss://')
   return {
     lazyConnect: true,
@@ -29,10 +30,23 @@ function buildRedisOptions(url: string): RedisOptions {
   }
 }
 
+function buildSubscriberOptions(url: string): RedisOptions {
+  const isTls = url.startsWith('rediss://')
+  return {
+    // Subscriber sockets must connect eagerly and never abort subscribe retries
+    lazyConnect: false,
+    maxRetriesPerRequest: null,
+    connectTimeout: 6_000,
+    keepAlive: 15_000,
+    enableReadyCheck: false,
+    ...(isTls ? { tls: {} } : {}),
+  }
+}
+
 function getOrCreateCommandClient(redisUrl: string): Redis {
   let client = sharedCommandClients.get(redisUrl)
   if (!client) {
-    client = new Redis(redisUrl, buildRedisOptions(redisUrl))
+    client = new Redis(redisUrl, buildCommandOptions(redisUrl))
     client.on('error', (err) => {
       console.error('[TcpRedis] Connection error:', err.message)
     })
@@ -92,8 +106,8 @@ export class TcpRedisAdapter implements KVStorageAdapter {
  * Native Redis SUBSCRIBE / PUBLISH event bus over REDIS_URL:
  * - Publishing reuses the singleton command client (0 extra TCP connections).
  * - Subscribing opens at most 1 dedicated subscriber socket ONLY while a WebSocket
- *   is actively connected, with a 5s idle grace window so 5-minute WebSocket rotations
- *   don't churn TCP handshakes.
+ *   is actively connected, re-subscribing automatically on every `ready` event so
+ *   transient disconnects never leave the channel unsubscribed.
  */
 export class RedisPubSubBus implements StateEventBus {
   public readonly isRealtime = true
@@ -101,6 +115,10 @@ export class RedisPubSubBus implements StateEventBus {
   private subClient: Redis | null = null
   private readonly handlers = new Set<(event: StatePubSubEvent) => void>()
   private idleCloseTimer: NodeJS.Timeout | null = null
+  private subscribed = false
+  private publishedCount = 0
+  private receivedCount = 0
+  private lastError: string | null = null
 
   constructor(private readonly redisUrl: string) {
     this.pubClient = getOrCreateCommandClient(redisUrl)
@@ -109,8 +127,12 @@ export class RedisPubSubBus implements StateEventBus {
   async publish(event: StatePubSubEvent): Promise<void> {
     try {
       await this.pubClient.publish(PUBSUB_CHANNEL, JSON.stringify(event))
+      this.publishedCount++
+      this.lastError = null
     } catch (err) {
-      console.error('[RedisPubSubBus] Publish failed:', err)
+      const msg = err instanceof Error ? err.message : String(err)
+      this.lastError = `publish: ${msg}`
+      console.error('[RedisPubSubBus] Publish failed:', msg)
     }
   }
 
@@ -140,15 +162,41 @@ export class RedisPubSubBus implements StateEventBus {
   private ensureSubscriberConnected(): void {
     if (this.subClient) return
 
-    const sub = new Redis(this.redisUrl, buildRedisOptions(this.redisUrl))
+    const sub = new Redis(this.redisUrl, buildSubscriberOptions(this.redisUrl))
     this.subClient = sub
 
+    const subscribeChannel = () => {
+      sub
+        .subscribe(PUBSUB_CHANNEL)
+        .then(() => {
+          this.subscribed = true
+          this.lastError = null
+        })
+        .catch((err) => {
+          this.subscribed = false
+          const msg = err instanceof Error ? err.message : String(err)
+          this.lastError = `subscribe: ${msg}`
+          console.error('[RedisPubSubBus] Subscribe error:', msg)
+        })
+    }
+
+    sub.on('ready', () => {
+      subscribeChannel()
+    })
+
+    sub.on('close', () => {
+      this.subscribed = false
+    })
+
     sub.on('error', (err) => {
+      this.subscribed = false
+      this.lastError = err.message
       console.error('[RedisPubSubBus] Subscriber error:', err.message)
     })
 
     sub.on('message', (channel: string, message: string) => {
       if (channel !== PUBSUB_CHANNEL) return
+      this.receivedCount++
       try {
         const parsed = JSON.parse(message) as StatePubSubEvent
         for (const h of this.handlers) {
@@ -159,17 +207,27 @@ export class RedisPubSubBus implements StateEventBus {
       }
     })
 
-    sub.subscribe(PUBSUB_CHANNEL).catch((err) => {
-      console.error('[RedisPubSubBus] Subscribe error:', err)
-    })
+    // Trigger initial subscribe immediately (and 'ready' re-subscribes on reconnects)
+    subscribeChannel()
   }
 
   private teardownSubscriber(): void {
     if (!this.subClient) return
     const sub = this.subClient
     this.subClient = null
+    this.subscribed = false
     sub.unsubscribe(PUBSUB_CHANNEL).catch(() => {})
     sub.disconnect()
+  }
+
+  getDiagnostics(): PubSubDiagnostics {
+    return {
+      isRealtime: true,
+      subscribed: this.subscribed,
+      publishedCount: this.publishedCount,
+      receivedCount: this.receivedCount,
+      lastError: this.lastError,
+    }
   }
 
   async close(): Promise<void> {
@@ -187,6 +245,15 @@ export class NoopEventBus implements StateEventBus {
   async publish(_event: StatePubSubEvent): Promise<void> {}
   subscribe(_handler: (event: StatePubSubEvent) => void): () => void {
     return () => {}
+  }
+  getDiagnostics(): PubSubDiagnostics {
+    return {
+      isRealtime: false,
+      subscribed: false,
+      publishedCount: 0,
+      receivedCount: 0,
+      lastError: null,
+    }
   }
   async close(): Promise<void> {}
 }

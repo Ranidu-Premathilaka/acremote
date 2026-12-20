@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import type { IncomingMessage, Server as HttpServer } from 'node:http'
 import type { Duplex } from 'node:stream'
-import { getDeadline, metric, waitUntil } from '@vercel/functions'
+import { getDeadline, metric } from '@vercel/functions'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
 import type {
   ACAction,
@@ -20,6 +20,7 @@ import { NoopEventBus } from '../storage/tcpRedisAdapter.js'
 import type { StateEventBus, StatePubSubEvent } from '../storage/types.js'
 
 const HEARTBEAT_INTERVAL_MS = 25_000
+const REALTIME_SAFETY_SYNC_MS = 15_000 // Lightweight fallback only if Pub/Sub is not subscribed
 const FALLBACK_POLL_INTERVAL_MS = 60_000 // Only used when REDIS_URL Pub/Sub is absent
 const DEADLINE_SAFETY_MARGIN_MS = 20_000
 const VERCEL_FALLBACK_ROTATION_MS = 275_000 // 25s before Hobby 300s maxDuration
@@ -382,19 +383,21 @@ export class DeviceHub implements CommandPublisher {
 
   /**
    * Push a newly mutated AC state immediately to local WebSockets (0 ms) AND
-   * broadcast via Redis Pub/Sub so any sibling serverless instance holding a WebSocket
-   * pushes in ~10 ms with zero polling!
+   * await Redis PUBLISH (~2 ms) so sibling serverless instances receive it immediately
+   * before the HTTP response finishes.
    */
-  publishCommand(record: ACStateRecord, actions: ACAction[]): void {
+  async publishCommand(
+    record: ACStateRecord,
+    actions: ACAction[]
+  ): Promise<void> {
     const deliveredCount = this.deliverToLocalSockets(record, actions)
 
     if (this.eventBus.isRealtime) {
-      const pubPromise = this.eventBus.publish({
+      await this.eventBus.publish({
         instanceId: this.instanceId,
         record,
         actions,
       })
-      waitUntil(pubPromise)
     }
 
     metric('ws.commands_pushed', 1, {
@@ -493,13 +496,21 @@ export class DeviceHub implements CommandPublisher {
       this.heartbeatTimer.unref?.()
     }
 
-    // 2. Cross-instance sync: use realtime Redis Pub/Sub (0 polling!) when available;
-    //    only fall back to a gentle 60s check when no TCP REDIS_URL is configured.
+    // 2. Cross-instance sync: use realtime Redis Pub/Sub (0 polling when subscribed!),
+    //    with an automatic safety check ONLY if Pub/Sub is temporarily unsubscribed.
     if (this.eventBus.isRealtime) {
       if (!this.unsubscribeBus) {
         this.unsubscribeBus = this.eventBus.subscribe(
           this.handleRemotePubSubEvent
         )
+      }
+      if (!this.fallbackSyncTimer) {
+        this.fallbackSyncTimer = setInterval(() => {
+          if (!this.eventBus.getDiagnostics().subscribed) {
+            void this.checkFallbackStateUpdates()
+          }
+        }, REALTIME_SAFETY_SYNC_MS)
+        this.fallbackSyncTimer.unref?.()
       }
     } else if (
       !this.fallbackSyncTimer &&
@@ -571,12 +582,14 @@ export class DeviceHub implements CommandPublisher {
     connectedDevices: ConnectedDeviceMeta[]
     adminWatchers: number
     realtimePubSub: boolean
+    pubsub: ReturnType<StateEventBus['getDiagnostics']>
   } {
     return {
       deviceConnected: this.devices.size > 0,
       connectedDevices: Array.from(this.devices).map((d) => ({ ...d.meta })),
       adminWatchers: this.admins.size,
       realtimePubSub: this.eventBus.isRealtime,
+      pubsub: this.eventBus.getDiagnostics(),
     }
   }
 

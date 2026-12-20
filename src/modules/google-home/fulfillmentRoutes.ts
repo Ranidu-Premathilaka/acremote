@@ -18,7 +18,7 @@ import type {
 import type { OAuthService } from '../oauth/oauthService.js'
 
 export interface CommandPublisher {
-  publishCommand(record: ACStateRecord, actions: ACAction[]): void
+  publishCommand(record: ACStateRecord, actions: ACAction[]): Promise<void> | void
 }
 
 export function createFulfillmentRoutes(
@@ -183,7 +183,7 @@ export function createFulfillmentRoutes(
                 const result =
                   await stateService.applyGoogleHomeCommands(execution)
                 if (result.changed) {
-                  publisher.publishCommand(result.record, result.actions)
+                  await publisher.publishCommand(result.record, result.actions)
                 }
 
                 commandResults.push({

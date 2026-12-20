@@ -757,6 +757,15 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
         subscribers.add(handler)
         return () => subscribers.delete(handler)
       },
+      getDiagnostics() {
+        return {
+          isRealtime: true,
+          subscribed: subscribers.size > 0,
+          publishedCount: 0,
+          receivedCount: 0,
+          lastError: null,
+        }
+      },
       async close() {},
     })
 

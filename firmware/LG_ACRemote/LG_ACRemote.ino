@@ -28,7 +28,7 @@
 #include "ac_injector.h"
 #include "state_store.h"
 
-#define FIRMWARE_VERSION "2.0.0"
+#define FIRMWARE_VERSION "2.0.1"
 #define INTER_SIGNAL_GAP_MS 160
 
 static WebSocketsClient webSocket;
@@ -37,6 +37,7 @@ static char wsExtraHeaders[192];
 static PersistedACState localState;
 static bool hasPersistedState = false;
 static bool wsConnected = false;
+static bool networkServicesStarted = false;
 static unsigned long lastWifiCheckMs = 0;
 
 // ----------------------------------------------------------------------------
@@ -259,8 +260,24 @@ static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
         return;
     }
 
-    // Skip hardware injection if we already applied this exact version (e.g. 5-min WS rotation)
-    if (hasPersistedState && incomingVersion <= localState.appliedVersion && !forceLight && !forceHighCool) {
+    // Skip hardware injection only if we already applied this exact version
+    // (Allow re-sync if server DB was reset to a lower version while pendingSync is true)
+    if (
+        hasPersistedState &&
+        incomingVersion == localState.appliedVersion &&
+        !forceLight &&
+        !forceHighCool
+    ) {
+        sendAck(localState.appliedVersion);
+        return;
+    }
+    if (
+        hasPersistedState &&
+        incomingVersion < localState.appliedVersion &&
+        !pendingSync &&
+        !forceLight &&
+        !forceHighCool
+    ) {
         sendAck(localState.appliedVersion);
         return;
     }
@@ -408,26 +425,34 @@ void setup() {
     if (WiFi.status() == WL_CONNECTED) {
         Serial.print(F("[WiFi] Connected, IP: "));
         Serial.println(WiFi.localIP());
+        setupOTA();
+        setupWebSocket();
+        networkServicesStarted = true;
     } else {
-        Serial.println(F("[WiFi] Initial connect timed out; continuing auto-reconnect in background"));
+        Serial.println(F("[WiFi] Router still booting; will start OTA & WebSocket once WiFi connects"));
     }
-
-    // 4. Start ArduinoOTA & WebSocket client
-    setupOTA();
-    setupWebSocket();
 }
 
 void loop() {
-    ArduinoOTA.handle();
-    webSocket.loop();
+    if (WiFi.status() == WL_CONNECTED) {
+        if (!networkServicesStarted) {
+            Serial.print(F("[WiFi] Connected, IP: "));
+            Serial.println(WiFi.localIP());
+            setupOTA();
+            setupWebSocket();
+            networkServicesStarted = true;
+        }
+        ArduinoOTA.handle();
+        webSocket.loop();
+        return;
+    }
 
-    // Non-blocking WiFi recovery check every 15 seconds
+    // Non-blocking WiFi recovery every 15 seconds (e.g. after power outage while router boots)
     unsigned long now = millis();
     if (now - lastWifiCheckMs >= 15000UL) {
         lastWifiCheckMs = now;
-        if (WiFi.status() != WL_CONNECTED) {
-            Serial.println(F("[WiFi] Reconnecting..."));
-            WiFi.reconnect();
-        }
+        Serial.println(F("[WiFi] Disconnected — retrying WiFi.begin()..."));
+        WiFi.disconnect();
+        WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     }
 }
