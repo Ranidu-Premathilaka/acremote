@@ -63,6 +63,7 @@ export interface AppConfig {
     redirectUris: string[]
   }
   storage: {
+    redisUrl?: string
     upstashUrl?: string
     upstashToken?: string
     blobToken?: string
@@ -93,6 +94,7 @@ export function getConfig(): AppConfig {
       redirectUris: parseRedirectUris(process.env.OAUTH_REDIRECT_URIS),
     },
     storage: {
+      redisUrl: process.env.REDIS_URL || process.env.KV_URL,
       upstashUrl:
         process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL,
       upstashToken:

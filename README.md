@@ -43,12 +43,14 @@ acremote/
 - Commits that **only** modify `firmware/**` or `README.md` are automatically skipped by `ignoreCommand` in `vercel.json` so firmware tweaks don't trigger unnecessary cloud rebuilds.
 - No compiled `dist/` files are tracked in Git — Vercel compiles TypeScript directly from `server.ts`.
 
-## Storage Auto-Detection
+## Storage & Pub/Sub Auto-Detection
 
-The server automatically selects persistent storage in this priority order:
-1. **Upstash Redis** (`UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`) — fastest KV option via Vercel Marketplace (`vercel install upstash`).
-2. **Vercel Blob** (`BLOB_READ_WRITE_TOKEN`) — works out-of-the-box with your existing Vercel Blob token (`allowOverwrite: true` + metadata `uploadedAt` cache-busting).
-3. **Local JSON Store** (`.data/local-kv.json`) — automatic zero-config persistence during local development (`npm run dev`).
+The server automatically configures tiered storage & event sync based on your environment variables:
+1. **`REDIS_URL` + `BLOB_READ_WRITE_TOKEN` (`redis+blob` — Recommended Tiered Setup)**:
+   - **L1 Fast Cache & Pub/Sub (`REDIS_URL`)**: Sub-3ms RAM reads/writes + native Redis `SUBSCRIBE`/`PUBLISH` for instant (~10 ms) cross-instance WebSocket pushes with **zero background polling**. Uses a module-level singleton socket (1–2 TCP connections total on Fluid Compute).
+   - **L2 Durable Persistence (`BLOB_READ_WRITE_TOKEN`)**: Background write-through via Vercel `waitUntil()`. If a RAM-only free Redis instance ever restarts and wipes memory, cache misses automatically read from Vercel Blob and re-warm Redis without losing AC state or Google Home OAuth links.
+2. **Standalone `REDIS_URL` / Upstash REST (`UPSTASH_REDIS_REST_URL` / `KV_REST_API_URL`) / `BLOB_READ_WRITE_TOKEN`**: Each also works standalone (or `upstash+blob` tiered).
+3. **Local JSON Store** (`.data/local-kv.json`): Automatic zero-config persistence during local development (`npm run dev`).
 
 ## Key Bugs Fixed in v2
 

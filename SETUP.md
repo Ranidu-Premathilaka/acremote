@@ -6,13 +6,14 @@ This guide walks through setting up **Vercel**, **Google Home**, and the **ESP82
 
 ## 1. Vercel Side (Environment Variables, Storage & Deploy)
 
-### A. Choose Persistent Storage (Pick One)
-The server auto-detects storage in this order:
-1. **Option 1 — Upstash Redis (Recommended, fastest KV):**
-   - In your Vercel project dashboard, go to **Storage** (or **Marketplace**) → install **Upstash Redis** and connect it to this project.
-   - Vercel automatically injects `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
-2. **Option 2 — Existing Vercel Blob (Zero new setup):**
-   - Keep your existing `BLOB_READ_WRITE_TOKEN` environment variable on Vercel. Nothing extra to install.
+### A. Persistent Storage & Pub/Sub
+The server auto-detects storage and pairs Redis + Blob automatically when both are present:
+1. **Recommended (`redis+blob` Tiered Setup — Unlimited Commands + Durable Persistence):**
+   - Connect **Redis** from the Vercel Marketplace (sets `REDIS_URL`) **and** keep your existing **Vercel Blob** store (`BLOB_READ_WRITE_TOKEN`).
+   - **Region tip**: Pick the **same region** for Redis and **Vercel Project Settings → Functions → Function Region** (e.g. **Mumbai / `bom1`** for both).
+   - Redis serves ~2 ms reads and zero-polling `SUBSCRIBE`/`PUBLISH` WebSocket events, while Vercel Blob persists AC state and Google Home OAuth tokens in the background via `waitUntil()` so a RAM-only Redis restart never loses data.
+2. **Standalone Alternatives:**
+   - Upstash Redis (`UPSTASH_REDIS_REST_URL` / `KV_REST_API_URL`) or Vercel Blob (`BLOB_READ_WRITE_TOKEN`) also work standalone.
 
 ### B. Set Vercel Environment Variables
 In **Vercel Dashboard → Project → Settings → Environment Variables**, ensure these are set (tip: run `openssl rand -hex 32` locally to generate random secrets):

@@ -14,7 +14,6 @@ import {
 } from '../../shared/protocol.js'
 
 const STATE_STORAGE_KEY = 'state:ac-unit-123'
-const DEVICE_SEEN_WRITE_THROTTLE_MS = 60_000
 
 function normalizeFanSpeedInput(raw: unknown): ACFanSpeed | null {
   if (isValidFanSpeed(raw)) return raw
@@ -39,7 +38,7 @@ export interface StateMutationResult {
 
 export class ACStateService {
   private mutationChain: Promise<unknown> = Promise.resolve()
-  private lastSeenPersistedAt = 0
+  private cachedRecord: ACStateRecord | null = null
 
   constructor(private readonly storage: KVStorageAdapter) {}
 
@@ -55,7 +54,7 @@ export class ACStateService {
   async getRecord(): Promise<ACStateRecord> {
     const existing = await this.storage.get<ACStateRecord>(STATE_STORAGE_KEY)
     if (existing && typeof existing.version === 'number' && existing.state) {
-      return {
+      const normalized: ACStateRecord = {
         version: existing.version,
         state: normalizeACState(existing.state),
         updatedAt: existing.updatedAt || new Date().toISOString(),
@@ -67,6 +66,8 @@ export class ACStateService {
         lastAckedAt: existing.lastAckedAt ?? null,
         lastDeviceSeenAt: existing.lastDeviceSeenAt ?? null,
       }
+      this.cachedRecord = normalized
+      return normalized
     }
 
     const initial: ACStateRecord = {
@@ -79,6 +80,7 @@ export class ACStateService {
       lastDeviceSeenAt: null,
     }
     await this.storage.set(STATE_STORAGE_KEY, initial)
+    this.cachedRecord = initial
     return initial
   }
 
@@ -193,7 +195,6 @@ export class ACStateService {
             for (const key of ['swing', 'high_cool', 'light'] as const) {
               if (typeof updates[key] === 'boolean') {
                 const val = updates[key] as boolean
-                // Always emit action for momentary toggles (high_cool, light) or changed swing
                 if (
                   next.toggles[key] !== val ||
                   key === 'high_cool' ||
@@ -228,6 +229,7 @@ export class ACStateService {
         updatedBy: 'google-home',
       }
       await this.storage.set(STATE_STORAGE_KEY, updated)
+      this.cachedRecord = updated
       return { record: updated, actions, changed: true }
     })
   }
@@ -251,68 +253,61 @@ export class ACStateService {
       })
 
       const changed = JSON.stringify(current.state) !== JSON.stringify(merged)
-      const now = new Date().toISOString()
+      if (!changed) {
+        return current
+      }
 
+      const now = new Date().toISOString()
       const updated: ACStateRecord = {
         ...current,
-        version: changed ? current.version + 1 : current.version,
+        version: current.version + 1,
         state: merged,
-        updatedAt: changed ? now : current.updatedAt,
-        updatedBy: changed ? source : current.updatedBy,
+        updatedAt: now,
+        updatedBy: source,
         lastDeviceSeenAt:
           source === 'device' ? now : current.lastDeviceSeenAt,
       }
       await this.storage.set(STATE_STORAGE_KEY, updated)
+      this.cachedRecord = updated
       return updated
     })
   }
 
   /**
    * Record that the ESP8266 confirmed injecting a given state version.
+   * Skips storage reads/writes completely if this version was already ACKed
+   * (e.g. during routine 5-minute WebSocket rotations).
    */
-  async acknowledgeVersion(version: number): Promise<ACStateRecord> {
+  async acknowledgeVersion(version: number): Promise<ACStateRecord | null> {
+    if (
+      this.cachedRecord &&
+      version <= this.cachedRecord.lastAckedVersion &&
+      this.cachedRecord.version === version
+    ) {
+      return this.cachedRecord
+    }
+
     return this.serialize(async () => {
       const current = await this.getRecord()
-      const now = new Date().toISOString()
       const acked = Math.max(
         current.lastAckedVersion,
         Math.min(version, current.version)
       )
-      if (
-        acked === current.lastAckedVersion &&
-        Date.now() - this.lastSeenPersistedAt < DEVICE_SEEN_WRITE_THROTTLE_MS
-      ) {
-        return { ...current, lastDeviceSeenAt: now }
+
+      if (acked === current.lastAckedVersion) {
+        return current
       }
 
-      this.lastSeenPersistedAt = Date.now()
+      const now = new Date().toISOString()
       const updated: ACStateRecord = {
         ...current,
         lastAckedVersion: acked,
-        lastAckedAt: acked !== current.lastAckedVersion ? now : current.lastAckedAt,
+        lastAckedAt: now,
         lastDeviceSeenAt: now,
       }
       await this.storage.set(STATE_STORAGE_KEY, updated)
+      this.cachedRecord = updated
       return updated
-    })
-  }
-
-  /**
-   * Throttled heartbeat update so device presence is persisted without excessive KV/Blob writes.
-   */
-  async recordDeviceHeartbeat(force = false): Promise<void> {
-    const nowMs = Date.now()
-    if (!force && nowMs - this.lastSeenPersistedAt < DEVICE_SEEN_WRITE_THROTTLE_MS) {
-      return
-    }
-    this.lastSeenPersistedAt = nowMs
-    await this.serialize(async () => {
-      const current = await this.getRecord()
-      const updated: ACStateRecord = {
-        ...current,
-        lastDeviceSeenAt: new Date(nowMs).toISOString(),
-      }
-      await this.storage.set(STATE_STORAGE_KEY, updated)
     })
   }
 }

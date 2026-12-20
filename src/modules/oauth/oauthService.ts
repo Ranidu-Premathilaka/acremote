@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import jwt from 'jsonwebtoken'
 import type { AppConfig } from '../../config/index.js'
 import { safeEqualStrings, sha256Hex } from '../auth/authService.js'
-import { VercelBlobAdapter } from '../storage/blobAdapter.js'
+import { extractBlobAdapter } from '../storage/index.js'
 import type { KVStorageAdapter } from '../storage/types.js'
 
 const AUTH_CODE_TTL_SECONDS = 10 * 60 // 10 minutes
@@ -130,8 +130,9 @@ export class OAuthService {
     let grant = await this.storage.get<StoredRefreshGrant>(refreshKey)
 
     // Seamless migration fallback if Google Home presents a pre-redesign v1 refresh token
-    if (!grant && this.storage instanceof VercelBlobAdapter) {
-      const legacy = await this.storage.getLegacyRawJson<LegacyBlobToken>(
+    const blobAdapter = extractBlobAdapter(this.storage)
+    if (!grant && blobAdapter) {
+      const legacy = await blobAdapter.getLegacyRawJson<LegacyBlobToken>(
         `oauth-refresh/${params.refreshToken}.json`
       )
       if (legacy && legacy.userId && legacy.clientId === params.clientId) {
@@ -179,8 +180,9 @@ export class OAuthService {
       // Fall through to legacy UUID access token check (valid up to 1h after deploy)
     }
 
-    if (this.storage instanceof VercelBlobAdapter && !token.includes('.')) {
-      const legacy = await this.storage.getLegacyRawJson<LegacyBlobToken>(
+    const blobAdapter = extractBlobAdapter(this.storage)
+    if (blobAdapter && !token.includes('.')) {
+      const legacy = await blobAdapter.getLegacyRawJson<LegacyBlobToken>(
         `oauth-token/${token}.json`
       )
       if (

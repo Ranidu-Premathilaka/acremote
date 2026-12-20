@@ -1,6 +1,7 @@
+import crypto from 'node:crypto'
 import type { IncomingMessage, Server as HttpServer } from 'node:http'
 import type { Duplex } from 'node:stream'
-import { getDeadline, metric } from '@vercel/functions'
+import { getDeadline, metric, waitUntil } from '@vercel/functions'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
 import type {
   ACAction,
@@ -15,9 +16,11 @@ import {
   SESSION_COOKIE_NAME,
 } from '../auth/authService.js'
 import type { CommandPublisher } from '../google-home/fulfillmentRoutes.js'
+import { NoopEventBus } from '../storage/tcpRedisAdapter.js'
+import type { StateEventBus, StatePubSubEvent } from '../storage/types.js'
 
 const HEARTBEAT_INTERVAL_MS = 25_000
-const CROSS_INSTANCE_SYNC_INTERVAL_MS = 3_000
+const FALLBACK_POLL_INTERVAL_MS = 60_000 // Only used when REDIS_URL Pub/Sub is absent
 const DEADLINE_SAFETY_MARGIN_MS = 20_000
 const VERCEL_FALLBACK_ROTATION_MS = 275_000 // 25s before Hobby 300s maxDuration
 
@@ -43,17 +46,23 @@ interface TrackedAdminSocket {
 }
 
 export class DeviceHub implements CommandPublisher {
+  private readonly instanceId = crypto.randomUUID()
   private readonly wss: WebSocketServer
   private readonly devices = new Set<TrackedDeviceSocket>()
   private readonly admins = new Set<TrackedAdminSocket>()
+  private readonly eventBus: StateEventBus
+  private unsubscribeBus: (() => void) | null = null
   private heartbeatTimer: NodeJS.Timeout | null = null
-  private syncTimer: NodeJS.Timeout | null = null
+  private fallbackSyncTimer: NodeJS.Timeout | null = null
+  private lastInMemoryDeviceSeenAt: string | null = null
 
   constructor(
     private readonly authService: AuthService,
-    private readonly stateService: ACStateService
+    private readonly stateService: ACStateService,
+    eventBus?: StateEventBus
   ) {
     this.wss = new WebSocketServer({ noServer: true })
+    this.eventBus = eventBus ?? new NoopEventBus()
   }
 
   attachToServer(server: HttpServer): void {
@@ -96,7 +105,6 @@ export class DeviceHub implements CommandPublisher {
   ): 'device' | 'admin' | null {
     const requestedRole = parsedUrl.searchParams.get('role')
 
-    // 1. Check device secret header or query param
     const deviceSecret =
       (req.headers['x-device-secret'] as string | undefined) ||
       (req.headers['x-secret-key'] as string | undefined) ||
@@ -109,7 +117,6 @@ export class DeviceHub implements CommandPublisher {
       return 'device'
     }
 
-    // 2. Check admin JWT via cookie, Authorization header, or token query param
     const authHeader = req.headers.authorization
     if (authHeader?.startsWith('Bearer ')) {
       if (this.authService.verifyAdminToken(authHeader.slice(7).trim())) {
@@ -133,11 +140,35 @@ export class DeviceHub implements CommandPublisher {
     return null
   }
 
+  private markDeviceActivity(isoTime = new Date().toISOString()): void {
+    this.lastInMemoryDeviceSeenAt = isoTime
+  }
+
+  /**
+   * Overlays the live in-memory device heartbeat timestamp onto a state record
+   * so admin dashboards always see fresh activity without writing to Redis every minute.
+   */
+  enrichRecordWithLivePresence(record: ACStateRecord): ACStateRecord {
+    if (
+      this.lastInMemoryDeviceSeenAt &&
+      (!record.lastDeviceSeenAt ||
+        this.lastInMemoryDeviceSeenAt > record.lastDeviceSeenAt)
+    ) {
+      return {
+        ...record,
+        lastDeviceSeenAt: this.lastInMemoryDeviceSeenAt,
+      }
+    }
+    return record
+  }
+
   private async handleDeviceConnection(
     ws: WebSocket,
     req: IncomingMessage
   ): Promise<void> {
     const nowIso = new Date().toISOString()
+    this.markDeviceActivity(nowIso)
+
     const headerDeviceId =
       typeof req.headers['x-device-id'] === 'string'
         ? req.headers['x-device-id']
@@ -158,12 +189,9 @@ export class DeviceHub implements CommandPublisher {
     }
 
     this.devices.add(tracked)
-    this.ensureTimersRunning()
+    this.ensureSubscriptionsAndTimers()
     this.scheduleGracefulRotation(tracked)
     metric('ws.device_connections', 1)
-
-    // Record initial presence and send authoritative state immediately
-    void this.stateService.recordDeviceHeartbeat(true)
 
     this.sendJson(ws, {
       type: 'welcome',
@@ -174,24 +202,27 @@ export class DeviceHub implements CommandPublisher {
       state: record.state,
     })
 
-    void this.broadcastAdminStatus()
+    void this.broadcastAdminStatus(record)
 
     ws.on('pong', () => {
+      const seenIso = new Date().toISOString()
       tracked.isAlive = true
-      tracked.meta.lastMessageAt = new Date().toISOString()
-      void this.stateService.recordDeviceHeartbeat(false)
+      tracked.meta.lastMessageAt = seenIso
+      this.markDeviceActivity(seenIso)
     })
 
     ws.on('message', (raw: RawData) => {
+      const seenIso = new Date().toISOString()
       tracked.isAlive = true
-      tracked.meta.lastMessageAt = new Date().toISOString()
+      tracked.meta.lastMessageAt = seenIso
+      this.markDeviceActivity(seenIso)
       void this.handleDeviceMessage(tracked, raw)
     })
 
     ws.on('close', () => {
       if (tracked.rotationTimer) clearTimeout(tracked.rotationTimer)
       this.devices.delete(tracked)
-      this.stopTimersIfIdle()
+      this.teardownSubscriptionsAndTimersIfIdle()
       void this.broadcastAdminStatus()
     })
 
@@ -230,15 +261,13 @@ export class DeviceHub implements CommandPublisher {
         if (typeof msg.rssi === 'number' && Number.isFinite(msg.rssi)) {
           tracked.meta.rssi = msg.rssi
         }
-        if (
-          typeof msg.appliedVersion === 'number' &&
-          msg.appliedVersion > 0
-        ) {
-          await this.stateService.acknowledgeVersion(msg.appliedVersion)
-        } else {
-          await this.stateService.recordDeviceHeartbeat(true)
+        let updated: ACStateRecord | null = null
+        if (typeof msg.appliedVersion === 'number' && msg.appliedVersion > 0) {
+          updated = await this.stateService.acknowledgeVersion(
+            msg.appliedVersion
+          )
         }
-        await this.broadcastAdminStatus()
+        await this.broadcastAdminStatus(updated ?? undefined)
         break
       }
 
@@ -248,15 +277,16 @@ export class DeviceHub implements CommandPublisher {
             tracked.lastSentVersion,
             msg.version
           )
-          await this.stateService.acknowledgeVersion(msg.version)
+          const updated = await this.stateService.acknowledgeVersion(
+            msg.version
+          )
           metric('ws.device_acks', 1)
-          await this.broadcastAdminStatus()
+          await this.broadcastAdminStatus(updated ?? undefined)
         }
         break
       }
 
       case 'ping': {
-        await this.stateService.recordDeviceHeartbeat(false)
         this.sendJson(tracked.ws, {
           type: 'pong',
           serverTime: new Date().toISOString(),
@@ -281,9 +311,11 @@ export class DeviceHub implements CommandPublisher {
   private async handleAdminConnection(ws: WebSocket): Promise<void> {
     const tracked: TrackedAdminSocket = { ws, isAlive: true }
     this.admins.add(tracked)
-    this.ensureTimersRunning()
+    this.ensureSubscriptionsAndTimers()
 
-    const record = await this.stateService.getRecord()
+    const record = this.enrichRecordWithLivePresence(
+      await this.stateService.getRecord()
+    )
     this.sendJson(ws, {
       type: 'status',
       deviceConnected: this.devices.size > 0,
@@ -312,7 +344,7 @@ export class DeviceHub implements CommandPublisher {
 
     ws.on('close', () => {
       this.admins.delete(tracked)
-      this.stopTimersIfIdle()
+      this.teardownSubscriptionsAndTimersIfIdle()
     })
 
     ws.on('error', () => {
@@ -320,10 +352,6 @@ export class DeviceHub implements CommandPublisher {
     })
   }
 
-  /**
-   * Gracefully rotate long-lived serverless WebSocket connections shortly before
-   * Vercel Function maxDuration expires, avoiding abrupt 504 socket drops.
-   */
   private scheduleGracefulRotation(tracked: TrackedDeviceSocket): void {
     const deadline = getDeadline()
     let msUntilRotate: number | null = null
@@ -353,15 +381,44 @@ export class DeviceHub implements CommandPublisher {
   }
 
   /**
-   * Immediately push a newly mutated AC state & action delta to all connected ESP8266 sockets
-   * and update any connected Admin Status UI tabs.
+   * Push a newly mutated AC state immediately to local WebSockets (0 ms) AND
+   * broadcast via Redis Pub/Sub so any sibling serverless instance holding a WebSocket
+   * pushes in ~10 ms with zero polling!
    */
   publishCommand(record: ACStateRecord, actions: ACAction[]): void {
+    const deliveredCount = this.deliverToLocalSockets(record, actions)
+
+    if (this.eventBus.isRealtime) {
+      const pubPromise = this.eventBus.publish({
+        instanceId: this.instanceId,
+        record,
+        actions,
+      })
+      waitUntil(pubPromise)
+    }
+
+    metric('ws.commands_pushed', 1, {
+      outcome:
+        deliveredCount > 0
+          ? 'delivered_instant'
+          : this.eventBus.isRealtime
+            ? 'published_pubsub'
+            : 'queued_for_sync',
+    })
+  }
+
+  private deliverToLocalSockets(
+    record: ACStateRecord,
+    actions: ACAction[]
+  ): number {
     const nowIso = new Date().toISOString()
     let deliveredCount = 0
 
     for (const dev of this.devices) {
-      if (dev.ws.readyState === WebSocket.OPEN) {
+      if (
+        dev.ws.readyState === WebSocket.OPEN &&
+        record.version > dev.lastSentVersion
+      ) {
         dev.lastSentVersion = record.version
         this.sendJson(dev.ws, {
           type: 'command',
@@ -374,18 +431,24 @@ export class DeviceHub implements CommandPublisher {
       }
     }
 
-    metric('ws.commands_pushed', 1, {
-      outcome: deliveredCount > 0 ? 'delivered_instant' : 'queued_for_sync',
-    })
-
     void this.broadcastAdminStatus(record)
+    return deliveredCount
+  }
+
+  private handleRemotePubSubEvent = (event: StatePubSubEvent): void => {
+    if (!event || event.instanceId === this.instanceId) {
+      return // Already delivered in-memory on this instance
+    }
+    this.deliverToLocalSockets(event.record, event.actions ?? [])
   }
 
   private async broadcastAdminStatus(
     existingRecord?: ACStateRecord
   ): Promise<void> {
     if (this.admins.size === 0) return
-    const record = existingRecord ?? (await this.stateService.getRecord())
+    const baseRecord = existingRecord ?? (await this.stateService.getRecord())
+    const record = this.enrichRecordWithLivePresence(baseRecord)
+
     const payload: WSServerMessage = {
       type: 'status',
       deviceConnected: this.devices.size > 0,
@@ -399,7 +462,8 @@ export class DeviceHub implements CommandPublisher {
     }
   }
 
-  private ensureTimersRunning(): void {
+  private ensureSubscriptionsAndTimers(): void {
+    // 1. WebSocket TCP keepalive ping (costs 0 database commands)
     if (!this.heartbeatTimer) {
       this.heartbeatTimer = setInterval(() => {
         for (const dev of this.devices) {
@@ -424,24 +488,33 @@ export class DeviceHub implements CommandPublisher {
             admin.ws.ping()
           }
         }
-        this.stopTimersIfIdle()
+        this.teardownSubscriptionsAndTimersIfIdle()
       }, HEARTBEAT_INTERVAL_MS)
       this.heartbeatTimer.unref?.()
     }
 
-    // Cross-instance sync safety net: if POST /fulfillment ever lands on a separate
-    // serverless instance while a WebSocket is open here, detect version bump and push!
-    if (!this.syncTimer && (this.devices.size > 0 || this.admins.size > 0)) {
-      this.syncTimer = setInterval(() => {
-        void this.checkCrossInstanceStateUpdates()
-      }, CROSS_INSTANCE_SYNC_INTERVAL_MS)
-      this.syncTimer.unref?.()
+    // 2. Cross-instance sync: use realtime Redis Pub/Sub (0 polling!) when available;
+    //    only fall back to a gentle 60s check when no TCP REDIS_URL is configured.
+    if (this.eventBus.isRealtime) {
+      if (!this.unsubscribeBus) {
+        this.unsubscribeBus = this.eventBus.subscribe(
+          this.handleRemotePubSubEvent
+        )
+      }
+    } else if (
+      !this.fallbackSyncTimer &&
+      (this.devices.size > 0 || this.admins.size > 0)
+    ) {
+      this.fallbackSyncTimer = setInterval(() => {
+        void this.checkFallbackStateUpdates()
+      }, FALLBACK_POLL_INTERVAL_MS)
+      this.fallbackSyncTimer.unref?.()
     }
   }
 
-  private async checkCrossInstanceStateUpdates(): Promise<void> {
+  private async checkFallbackStateUpdates(): Promise<void> {
     if (this.devices.size === 0 && this.admins.size === 0) {
-      this.stopTimersIfIdle()
+      this.teardownSubscriptionsAndTimersIfIdle()
       return
     }
     try {
@@ -466,19 +539,23 @@ export class DeviceHub implements CommandPublisher {
         await this.broadcastAdminStatus(record)
       }
     } catch (err) {
-      console.error('[DeviceHub] Cross-instance sync check failed:', err)
+      console.error('[DeviceHub] Fallback sync check failed:', err)
     }
   }
 
-  private stopTimersIfIdle(): void {
+  private teardownSubscriptionsAndTimersIfIdle(): void {
     if (this.devices.size === 0 && this.admins.size === 0) {
       if (this.heartbeatTimer) {
         clearInterval(this.heartbeatTimer)
         this.heartbeatTimer = null
       }
-      if (this.syncTimer) {
-        clearInterval(this.syncTimer)
-        this.syncTimer = null
+      if (this.fallbackSyncTimer) {
+        clearInterval(this.fallbackSyncTimer)
+        this.fallbackSyncTimer = null
+      }
+      if (this.unsubscribeBus) {
+        this.unsubscribeBus()
+        this.unsubscribeBus = null
       }
     }
   }
@@ -493,19 +570,26 @@ export class DeviceHub implements CommandPublisher {
     deviceConnected: boolean
     connectedDevices: ConnectedDeviceMeta[]
     adminWatchers: number
+    realtimePubSub: boolean
   } {
     return {
       deviceConnected: this.devices.size > 0,
       connectedDevices: Array.from(this.devices).map((d) => ({ ...d.meta })),
       adminWatchers: this.admins.size,
+      realtimePubSub: this.eventBus.isRealtime,
     }
   }
 
   async close(): Promise<void> {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer)
-    if (this.syncTimer) clearInterval(this.syncTimer)
+    if (this.fallbackSyncTimer) clearInterval(this.fallbackSyncTimer)
     this.heartbeatTimer = null
-    this.syncTimer = null
+    this.fallbackSyncTimer = null
+
+    if (this.unsubscribeBus) {
+      this.unsubscribeBus()
+      this.unsubscribeBus = null
+    }
 
     for (const dev of this.devices) {
       if (dev.rotationTimer) clearTimeout(dev.rotationTimer)
