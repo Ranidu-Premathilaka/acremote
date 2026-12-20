@@ -29,8 +29,9 @@
 #include "ac_injector.h"
 #include "state_store.h"
 #include "local_ui.h"
+#include "local_ui_icons.h"
 
-#define FIRMWARE_VERSION "2.1.0"
+#define FIRMWARE_VERSION "2.1.1"
 #define INTER_SIGNAL_GAP_MS 160
 
 static WebSocketsClient webSocket;
@@ -481,6 +482,23 @@ static void handleLocalStatePost() {
 static void setupLocalWebServer() {
     localServer.on("/", HTTP_GET, []() {
         localServer.send_P(200, PSTR("text/html; charset=utf-8"), LOCAL_UI_HTML);
+    });
+    localServer.on("/manifest.webmanifest", HTTP_GET, []() {
+        localServer.sendHeader(F("Cache-Control"), F("no-cache"));
+        localServer.send_P(200, PSTR("application/manifest+json"), LOCAL_UI_MANIFEST);
+    });
+    localServer.on("/sw.js", HTTP_GET, []() {
+        localServer.sendHeader(F("Cache-Control"), F("no-cache"));
+        localServer.sendHeader(F("Service-Worker-Allowed"), F("/"));
+        localServer.send_P(200, PSTR("application/javascript; charset=utf-8"), LOCAL_UI_SW_JS);
+    });
+    localServer.on("/icon-192.png", HTTP_GET, []() {
+        localServer.sendHeader(F("Cache-Control"), F("public, max-age=86400"));
+        localServer.send_P(200, PSTR("image/png"), reinterpret_cast<const char*>(ICON_192_PNG), ICON_192_PNG_LEN);
+    });
+    localServer.on("/icon-512.png", HTTP_GET, []() {
+        localServer.sendHeader(F("Cache-Control"), F("public, max-age=86400"));
+        localServer.send_P(200, PSTR("image/png"), reinterpret_cast<const char*>(ICON_512_PNG), ICON_512_PNG_LEN);
     });
     localServer.on("/api/state", HTTP_GET, []() {
         sendLocalStateResponse(200);
