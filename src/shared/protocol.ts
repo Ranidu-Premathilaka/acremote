@@ -94,6 +94,11 @@ export type WSServerMessage =
       state: ACState
     }
   | {
+      type: 'state_accepted'
+      serverTime: string
+      version: number
+    }
+  | {
       type: 'pong'
       serverTime: string
     }

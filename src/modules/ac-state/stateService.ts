@@ -253,17 +253,33 @@ export class ACStateService {
       })
 
       const changed = JSON.stringify(current.state) !== JSON.stringify(merged)
+      const now = new Date().toISOString()
+
       if (!changed) {
+        if (source === 'device' && current.lastAckedVersion < current.version) {
+          const ackedCurrent: ACStateRecord = {
+            ...current,
+            lastAckedVersion: current.version,
+            lastAckedAt: now,
+            lastDeviceSeenAt: now,
+          }
+          await this.storage.set(STATE_STORAGE_KEY, ackedCurrent)
+          this.cachedRecord = ackedCurrent
+          return ackedCurrent
+        }
         return current
       }
 
-      const now = new Date().toISOString()
+      const nextVersion = current.version + 1
       const updated: ACStateRecord = {
         ...current,
-        version: current.version + 1,
+        version: nextVersion,
         state: merged,
         updatedAt: now,
         updatedBy: source,
+        lastAckedVersion:
+          source === 'device' ? nextVersion : current.lastAckedVersion,
+        lastAckedAt: source === 'device' ? now : current.lastAckedAt,
         lastDeviceSeenAt:
           source === 'device' ? now : current.lastDeviceSeenAt,
       }

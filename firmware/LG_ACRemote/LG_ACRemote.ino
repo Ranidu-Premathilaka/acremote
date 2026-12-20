@@ -14,6 +14,7 @@
 
 #include <ESP8266WiFi.h>
 #include <ESP8266mDNS.h>
+#include <ESP8266WebServer.h>
 #include <WiFiUdp.h>
 #include <ArduinoOTA.h>
 #include <WebSocketsClient.h>
@@ -27,11 +28,13 @@
 
 #include "ac_injector.h"
 #include "state_store.h"
+#include "local_ui.h"
 
-#define FIRMWARE_VERSION "2.0.1"
+#define FIRMWARE_VERSION "2.1.0"
 #define INTER_SIGNAL_GAP_MS 160
 
 static WebSocketsClient webSocket;
+static ESP8266WebServer localServer(80);
 static char wsExtraHeaders[192];
 
 static PersistedACState localState;
@@ -58,6 +61,32 @@ static uint8_t parseFanSpeedIndex(const char* fanStr) {
     if (strcmp(fanStr, "low_key") == 0 || strcmp(fanStr, "low") == 0) return LOW_SPEED;
     if (strcmp(fanStr, "auto_key") == 0 || strcmp(fanStr, "auto") == 0) return AUTO_SPEED;
     return HIGH_SPEED;
+}
+
+static const char* modeToString(uint8_t mode) {
+    if (mode == OP_MODE_FAN_ONLY) return "fan-only";
+    if (mode == OP_MODE_DRY) return "dry";
+    return "cool";
+}
+
+static const char* fanIndexToString(uint8_t fanIndex) {
+    switch (fanIndex) {
+        case MID_SPEED: return "medium_key";
+        case LOW_SPEED: return "low_key";
+        case AUTO_SPEED: return "auto_key";
+        default: return "high_key";
+    }
+}
+
+static void populateStateJson(JsonObject stateObj, const PersistedACState& st) {
+    stateObj["on"] = (st.on != 0);
+    stateObj["mode"] = modeToString(st.mode);
+    stateObj["temperature"] = st.tempCelsius;
+    stateObj["fanSpeed"] = fanIndexToString(st.fanIndex);
+    JsonObject toggles = stateObj["toggles"].to<JsonObject>();
+    toggles["swing"] = (st.swing != 0);
+    toggles["high_cool"] = (st.highCool != 0);
+    toggles["light"] = (st.light != 0);
 }
 
 static void syncInjectorGlobalsFromState(const PersistedACState& st) {
@@ -200,6 +229,18 @@ static void sendHello() {
     webSocket.sendTXT(out);
 }
 
+static void sendReportState() {
+    if (!wsConnected) return;
+    JsonDocument doc;
+    doc["type"] = "report_state";
+    JsonObject stateObj = doc["state"].to<JsonObject>();
+    populateStateJson(stateObj, localState);
+    String out;
+    serializeJson(doc, out);
+    webSocket.sendTXT(out);
+    Serial.println(F("[WS] Reported local AC state to cloud"));
+}
+
 static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
     uint32_t incomingVersion = doc["version"] | 0;
     JsonObject stateObj = doc["state"];
@@ -249,6 +290,14 @@ static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
     bool isCommand = (strcmp(msgType, "command") == 0);
     bool pendingSync = doc["pendingSync"] | false;
 
+    // If the user changed the AC locally while internet was offline, do not let
+    // stale cloud `welcome` state overwrite our local state; push `report_state` instead.
+    if (isWelcome && hasPersistedState && localState.localDirty) {
+        Serial.println(F("[WS] Local changes pending cloud sync — ignoring stale welcome"));
+        sendReportState();
+        return;
+    }
+
     // On first boot with blank EEPROM and no un-ACKed command pending on server,
     // adopt the server's baseline state silently without beeping the AC.
     if (isWelcome && !hasPersistedState && !pendingSync) {
@@ -288,6 +337,7 @@ static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
     applyHardwareTransition(localState, target, forceLight, forceHighCool);
 
     localState = target;
+    localState.localDirty = 0;
     hasPersistedState = true;
     savePersistedState(localState);
     sendAck(incomingVersion);
@@ -306,6 +356,9 @@ static void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
             wsConnected = true;
             Serial.printf("[WS] Connected to %s%s\n", WS_HOST, WS_PATH);
             sendHello();
+            if (hasPersistedState && localState.localDirty) {
+                sendReportState();
+            }
             break;
 
         case WStype_TEXT: {
@@ -322,6 +375,15 @@ static void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
                 strcmp(msgType, "sync") == 0
             ) {
                 handleIncomingServerState(doc, msgType);
+            } else if (strcmp(msgType, "state_accepted") == 0) {
+                uint32_t acceptedVersion = doc["version"] | 0;
+                if (acceptedVersion > 0) {
+                    localState.appliedVersion = acceptedVersion;
+                }
+                localState.localDirty = 0;
+                hasPersistedState = true;
+                savePersistedState(localState);
+                Serial.printf("[WS] Cloud accepted local state as v%u\n", localState.appliedVersion);
             } else if (strcmp(msgType, "reconnect") == 0) {
                 Serial.println(F("[WS] Server requested graceful rotation"));
             }
@@ -331,6 +393,109 @@ static void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
         default:
             break;
     }
+}
+
+// ----------------------------------------------------------------------------
+// Local LAN Web Remote (works with zero internet access)
+// ----------------------------------------------------------------------------
+
+static void sendLocalStateResponse(int statusCode = 200) {
+    JsonDocument doc;
+    doc["ok"] = true;
+    doc["appliedVersion"] = localState.appliedVersion;
+    doc["localDirty"] = (localState.localDirty != 0);
+    doc["wsConnected"] = wsConnected;
+    doc["rssi"] = WiFi.RSSI();
+    doc["ip"] = WiFi.localIP().toString();
+    doc["firmwareVersion"] = FIRMWARE_VERSION;
+    JsonObject stateObj = doc["state"].to<JsonObject>();
+    populateStateJson(stateObj, localState);
+
+    String out;
+    serializeJson(doc, out);
+    localServer.sendHeader(F("Cache-Control"), F("no-store"));
+    localServer.send(statusCode, F("application/json"), out);
+}
+
+static void handleLocalStatePost() {
+    if (!localServer.hasArg("plain")) {
+        localServer.send(400, F("application/json"), F("{\"error\":\"Missing JSON body\"}"));
+        return;
+    }
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, localServer.arg("plain"));
+    if (err) {
+        localServer.send(400, F("application/json"), F("{\"error\":\"Invalid JSON\"}"));
+        return;
+    }
+
+    PersistedACState target = localState;
+    if (doc["on"].is<bool>()) {
+        target.on = doc["on"].as<bool>() ? 1 : 0;
+    }
+    if (doc["mode"].is<const char*>()) {
+        target.mode = parseOperatingMode(doc["mode"].as<const char*>());
+    }
+    if (doc["temperature"].is<int>()) {
+        int tempC = doc["temperature"].as<int>();
+        if (tempC < 18) tempC = 18;
+        if (tempC > 30) tempC = 30;
+        target.tempCelsius = (uint8_t)tempC;
+    }
+    if (doc["fanSpeed"].is<const char*>()) {
+        target.fanIndex = parseFanSpeedIndex(doc["fanSpeed"].as<const char*>());
+    }
+
+    JsonObject toggles = doc["toggles"];
+    if (!toggles.isNull()) {
+        if (toggles["swing"].is<bool>()) {
+            target.swing = toggles["swing"].as<bool>() ? 1 : 0;
+        }
+        if (toggles["high_cool"].is<bool>()) {
+            target.highCool = toggles["high_cool"].as<bool>() ? 1 : 0;
+        }
+        if (toggles["light"].is<bool>()) {
+            target.light = toggles["light"].as<bool>() ? 1 : 0;
+        }
+    }
+
+    bool forceLight = doc["forceLight"] | false;
+    bool forceHighCool = doc["forceHighCool"] | false;
+
+    Serial.println(F("[LocalUI] Applying LAN command directly to AC"));
+    applyHardwareTransition(localState, target, forceLight, forceHighCool);
+
+    localState = target;
+    localState.localDirty = 1;
+    hasPersistedState = true;
+    savePersistedState(localState);
+
+    if (wsConnected) {
+        sendReportState();
+    }
+
+    sendLocalStateResponse(200);
+}
+
+static void setupLocalWebServer() {
+    localServer.on("/", HTTP_GET, []() {
+        localServer.send_P(200, PSTR("text/html; charset=utf-8"), LOCAL_UI_HTML);
+    });
+    localServer.on("/api/state", HTTP_GET, []() {
+        sendLocalStateResponse(200);
+    });
+    localServer.on("/api/state", HTTP_POST, handleLocalStatePost);
+    localServer.onNotFound([]() {
+        localServer.sendHeader(F("Location"), F("/"), true);
+        localServer.send(302, F("text/plain"), F(""));
+    });
+    localServer.begin();
+    MDNS.addService("http", "tcp", 80);
+    Serial.printf("[LocalUI] Ready at http://%s/ and http://%s.local/\n",
+        WiFi.localIP().toString().c_str(),
+        OTA_HOSTNAME
+    );
 }
 
 // ----------------------------------------------------------------------------
@@ -428,10 +593,11 @@ void setup() {
         Serial.print(F("[WiFi] Connected, IP: "));
         Serial.println(WiFi.localIP());
         setupOTA();
+        setupLocalWebServer();
         setupWebSocket();
         networkServicesStarted = true;
     } else {
-        Serial.println(F("[WiFi] Router still booting; will start OTA & WebSocket once WiFi connects"));
+        Serial.println(F("[WiFi] Router still booting; will start OTA, Local UI & WebSocket once WiFi connects"));
     }
 }
 
@@ -441,10 +607,12 @@ void loop() {
             Serial.print(F("[WiFi] Connected, IP: "));
             Serial.println(WiFi.localIP());
             setupOTA();
+            setupLocalWebServer();
             setupWebSocket();
             networkServicesStarted = true;
         }
         ArduinoOTA.handle();
+        localServer.handleClient();
         webSocket.loop();
         return;
     }
