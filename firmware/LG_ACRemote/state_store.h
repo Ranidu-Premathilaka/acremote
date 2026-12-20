@@ -21,7 +21,7 @@ struct PersistedACState {
     uint8_t swing;
     uint8_t highCool;
     uint8_t light;
-    uint8_t reserved;
+    uint8_t localDirty;  // 1 if changed via local LAN UI while cloud WS was offline
     uint16_t crc;
 };
 
@@ -70,7 +70,7 @@ inline bool loadPersistedState(PersistedACState& out) {
 
 inline void savePersistedState(PersistedACState state) {
     state.magic = STATE_MAGIC;
-    state.reserved = 0;
+    state.localDirty = state.localDirty ? 1 : 0;
     state.crc = computeStateCrc(state);
 
     PersistedACState existing;

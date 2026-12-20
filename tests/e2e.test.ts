@@ -912,4 +912,75 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
 
     deviceWs.close()
   })
+
+  it('accepts offline local UI report_state from ESP8266, marks it ACKed, replies state_accepted, and syncs to Google Home QUERY', async () => {
+    const { bundle, baseUrl, wsUrl } = await startTestServer()
+    activeBundles.push(bundle)
+
+    const { accessToken } = await completeOAuthFlow(baseUrl)
+
+    const deviceWs = new WebSocket(wsUrl, {
+      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
+    })
+    await waitForWsMessage(deviceWs, (m) => m.type === 'welcome')
+
+    // ESP8266 reports state changed locally via LAN UI while internet was down
+    const acceptedPromise = waitForWsMessage(
+      deviceWs,
+      (m) => m.type === 'state_accepted'
+    )
+    deviceWs.send(
+      JSON.stringify({
+        type: 'report_state',
+        state: {
+          on: true,
+          mode: 'dry',
+          temperature: 21,
+          fanSpeed: 'low_key',
+          toggles: { swing: true, high_cool: false, light: false },
+        },
+      })
+    )
+
+    const accepted = await acceptedPromise
+    assert.equal(accepted.type, 'state_accepted')
+    assert.equal(accepted.version, 2)
+
+    // Admin status must show v2 already ACKed (never Pending ACK)
+    const statusRes = await fetch(`${baseUrl}/api/status`, {
+      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
+    })
+    const statusBody = (await statusRes.json()) as any
+    assert.equal(statusBody.ac.version, 2)
+    assert.equal(statusBody.ac.lastAckedVersion, 2)
+    assert.equal(statusBody.ac.updatedBy, 'device')
+
+    // Google Home QUERY must immediately reflect the local offline change
+    const queryRes = await fetch(`${baseUrl}/fulfillment`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        requestId: 'req-query-after-local-report',
+        inputs: [
+          {
+            intent: 'action.devices.QUERY',
+            payload: { devices: [{ id: 'ac-unit-123' }] },
+          },
+        ],
+      }),
+    })
+    const queryBody = (await queryRes.json()) as any
+    const devState = queryBody.payload.devices['ac-unit-123']
+    assert.equal(devState.on, true)
+    assert.equal(devState.thermostatMode, 'dry')
+    assert.equal(devState.thermostatTemperatureSetpoint, 21)
+    assert.equal(devState.currentFanSpeedSetting, 'low_key')
+    assert.equal(devState.currentToggleSettings.swing, true)
+    assert.equal(devState.currentToggleSettings.light, false)
+
+    deviceWs.close()
+  })
 })

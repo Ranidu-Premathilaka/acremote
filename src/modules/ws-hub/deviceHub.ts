@@ -413,6 +413,11 @@ export class DeviceHub implements CommandPublisher {
           tracked.lastSentVersion = updated.version
           tracked.lastAckedVersion = updated.version
           this.trackLatestRecord(updated)
+          tracked.sendInWsContext({
+            type: 'state_accepted',
+            serverTime: new Date().toISOString(),
+            version: updated.version,
+          })
           await this.broadcastAdminStatus(updated)
         }
         break
