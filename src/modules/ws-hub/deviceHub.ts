@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks'
 import crypto from 'node:crypto'
 import type { IncomingMessage, Server as HttpServer } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -20,7 +21,8 @@ import { NoopEventBus } from '../storage/tcpRedisAdapter.js'
 import type { StateEventBus, StatePubSubEvent } from '../storage/types.js'
 
 const HEARTBEAT_INTERVAL_MS = 25_000
-const REALTIME_SAFETY_SYNC_MS = 15_000 // Lightweight fallback only if Pub/Sub is not subscribed
+const IN_MEMORY_ACK_RETRY_MS = 1_500 // Zero-DB RAM check inside GET /ws context until ACKed
+const REALTIME_SAFETY_SYNC_MS = 15_000 // DB fallback only if Pub/Sub is not subscribed
 const FALLBACK_POLL_INTERVAL_MS = 60_000 // Only used when REDIS_URL Pub/Sub is absent
 const DEADLINE_SAFETY_MARGIN_MS = 20_000
 const VERCEL_FALLBACK_ROTATION_MS = 275_000 // 25s before Hobby 300s maxDuration
@@ -31,19 +33,33 @@ export interface ConnectedDeviceMeta {
   rssi: number | null
   connectedAt: string
   lastMessageAt: string
+  lastSentVersion: number
+  lastAckedVersion: number
+  sendCount: number
+  lastSendError: string | null
 }
 
 interface TrackedDeviceSocket {
   ws: WebSocket
   isAlive: boolean
   lastSentVersion: number
-  meta: ConnectedDeviceMeta
+  lastSentAtMs: number
+  lastAckedVersion: number
+  sendCount: number
+  lastSendError: string | null
+  sendInWsContext: (payload: WSServerMessage) => void
+  retryTimer?: NodeJS.Timeout
   rotationTimer?: NodeJS.Timeout
+  meta: Omit<
+    ConnectedDeviceMeta,
+    'lastSentVersion' | 'lastAckedVersion' | 'sendCount' | 'lastSendError'
+  >
 }
 
 interface TrackedAdminSocket {
   ws: WebSocket
   isAlive: boolean
+  sendInWsContext: (payload: WSServerMessage) => void
 }
 
 export class DeviceHub implements CommandPublisher {
@@ -56,6 +72,8 @@ export class DeviceHub implements CommandPublisher {
   private heartbeatTimer: NodeJS.Timeout | null = null
   private fallbackSyncTimer: NodeJS.Timeout | null = null
   private lastInMemoryDeviceSeenAt: string | null = null
+  private latestRecord: ACStateRecord | null = null
+  private latestActions: ACAction[] = []
 
   constructor(
     private readonly authService: AuthService,
@@ -145,6 +163,18 @@ export class DeviceHub implements CommandPublisher {
     this.lastInMemoryDeviceSeenAt = isoTime
   }
 
+  private trackLatestRecord(
+    record: ACStateRecord,
+    actions?: ACAction[]
+  ): void {
+    if (!this.latestRecord || record.version >= this.latestRecord.version) {
+      this.latestRecord = record
+      if (actions) {
+        this.latestActions = actions
+      }
+    }
+  }
+
   /**
    * Overlays the live in-memory device heartbeat timestamp onto a state record
    * so admin dashboards always see fresh activity without writing to Redis every minute.
@@ -176,10 +206,19 @@ export class DeviceHub implements CommandPublisher {
         : 'esp8266-ac'
 
     const record = await this.stateService.getRecord()
+    this.trackLatestRecord(record)
+
+    // Bind ws.send() to THIS GET /ws request's AsyncLocalStorage context so calls
+    // triggered from POST /fulfillment or Redis Pub/Sub always flush cleanly on Vercel Fluid Compute.
     const tracked: TrackedDeviceSocket = {
       ws,
       isAlive: true,
       lastSentVersion: record.version,
+      lastSentAtMs: Date.now(),
+      lastAckedVersion: record.lastAckedVersion,
+      sendCount: 0,
+      lastSendError: null,
+      sendInWsContext: () => {},
       meta: {
         deviceId: headerDeviceId,
         firmwareVersion: 'unknown',
@@ -189,12 +228,46 @@ export class DeviceHub implements CommandPublisher {
       },
     }
 
+    tracked.sendInWsContext = AsyncResource.bind((payload: WSServerMessage) => {
+      if (ws.readyState !== WebSocket.OPEN) return
+      tracked.sendCount++
+      ws.send(JSON.stringify(payload), (err) => {
+        if (err) {
+          tracked.lastSendError = err.message
+          console.error('[DeviceHub] ws.send error:', err.message)
+        } else {
+          tracked.lastSendError = null
+        }
+      })
+    })
+
+    // Per-socket zero-DB in-memory ACK check bound directly to GET /ws's context:
+    // If latestRecord has an un-ACKed version, pushes `sync` cleanly until ACKed.
+    tracked.retryTimer = setInterval(() => {
+      const latest = this.latestRecord
+      if (!latest || ws.readyState !== WebSocket.OPEN) return
+      if (
+        latest.version > tracked.lastAckedVersion &&
+        Date.now() - tracked.lastSentAtMs >= IN_MEMORY_ACK_RETRY_MS
+      ) {
+        tracked.lastSentVersion = latest.version
+        tracked.lastSentAtMs = Date.now()
+        tracked.sendInWsContext({
+          type: 'sync',
+          serverTime: new Date().toISOString(),
+          version: latest.version,
+          state: latest.state,
+        })
+      }
+    }, IN_MEMORY_ACK_RETRY_MS)
+    tracked.retryTimer.unref?.()
+
     this.devices.add(tracked)
     this.ensureSubscriptionsAndTimers()
     this.scheduleGracefulRotation(tracked)
     metric('ws.device_connections', 1)
 
-    this.sendJson(ws, {
+    tracked.sendInWsContext({
       type: 'welcome',
       serverTime: new Date().toISOString(),
       version: record.version,
@@ -222,12 +295,14 @@ export class DeviceHub implements CommandPublisher {
 
     ws.on('close', () => {
       if (tracked.rotationTimer) clearTimeout(tracked.rotationTimer)
+      if (tracked.retryTimer) clearInterval(tracked.retryTimer)
       this.devices.delete(tracked)
       this.teardownSubscriptionsAndTimersIfIdle()
       void this.broadcastAdminStatus()
     })
 
     ws.on('error', (err) => {
+      tracked.lastSendError = err.message
       console.error('[DeviceHub] Device socket error:', err)
     })
   }
@@ -240,7 +315,7 @@ export class DeviceHub implements CommandPublisher {
     try {
       msg = JSON.parse(raw.toString('utf8')) as WSClientMessage
     } catch {
-      this.sendJson(tracked.ws, {
+      tracked.sendInWsContext({
         type: 'error',
         message: 'Invalid JSON message',
       })
@@ -264,9 +339,14 @@ export class DeviceHub implements CommandPublisher {
         }
         let updated: ACStateRecord | null = null
         if (typeof msg.appliedVersion === 'number' && msg.appliedVersion > 0) {
+          tracked.lastAckedVersion = Math.max(
+            tracked.lastAckedVersion,
+            msg.appliedVersion
+          )
           updated = await this.stateService.acknowledgeVersion(
             msg.appliedVersion
           )
+          if (updated) this.trackLatestRecord(updated)
         }
         await this.broadcastAdminStatus(updated ?? undefined)
         break
@@ -278,9 +358,14 @@ export class DeviceHub implements CommandPublisher {
             tracked.lastSentVersion,
             msg.version
           )
+          tracked.lastAckedVersion = Math.max(
+            tracked.lastAckedVersion,
+            msg.version
+          )
           const updated = await this.stateService.acknowledgeVersion(
             msg.version
           )
+          if (updated) this.trackLatestRecord(updated)
           metric('ws.device_acks', 1)
           await this.broadcastAdminStatus(updated ?? undefined)
         }
@@ -288,7 +373,7 @@ export class DeviceHub implements CommandPublisher {
       }
 
       case 'ping': {
-        this.sendJson(tracked.ws, {
+        tracked.sendInWsContext({
           type: 'pong',
           serverTime: new Date().toISOString(),
         })
@@ -302,6 +387,8 @@ export class DeviceHub implements CommandPublisher {
             'device'
           )
           tracked.lastSentVersion = updated.version
+          tracked.lastAckedVersion = updated.version
+          this.trackLatestRecord(updated)
           await this.broadcastAdminStatus(updated)
         }
         break
@@ -310,14 +397,19 @@ export class DeviceHub implements CommandPublisher {
   }
 
   private async handleAdminConnection(ws: WebSocket): Promise<void> {
-    const tracked: TrackedAdminSocket = { ws, isAlive: true }
+    const sendInWsContext = AsyncResource.bind((payload: WSServerMessage) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(payload))
+      }
+    })
+    const tracked: TrackedAdminSocket = { ws, isAlive: true, sendInWsContext }
     this.admins.add(tracked)
     this.ensureSubscriptionsAndTimers()
 
     const record = this.enrichRecordWithLivePresence(
       await this.stateService.getRecord()
     )
-    this.sendJson(ws, {
+    tracked.sendInWsContext({
       type: 'status',
       deviceConnected: this.devices.size > 0,
       connectedDevices: this.devices.size,
@@ -333,7 +425,7 @@ export class DeviceHub implements CommandPublisher {
       try {
         const parsed = JSON.parse(raw.toString('utf8')) as { type?: string }
         if (parsed?.type === 'ping') {
-          this.sendJson(ws, {
+          tracked.sendInWsContext({
             type: 'pong',
             serverTime: new Date().toISOString(),
           })
@@ -369,7 +461,7 @@ export class DeviceHub implements CommandPublisher {
     if (msUntilRotate !== null) {
       const timer = setTimeout(() => {
         if (tracked.ws.readyState === WebSocket.OPEN) {
-          this.sendJson(tracked.ws, {
+          tracked.sendInWsContext({
             type: 'reconnect',
             reason: 'deadline_approaching',
           })
@@ -382,14 +474,14 @@ export class DeviceHub implements CommandPublisher {
   }
 
   /**
-   * Push a newly mutated AC state immediately to local WebSockets (0 ms) AND
-   * await Redis PUBLISH (~2 ms) so sibling serverless instances receive it immediately
-   * before the HTTP response finishes.
+   * Push a newly mutated AC state immediately to local WebSockets (bound to GET /ws context)
+   * AND await Redis PUBLISH (~2 ms) so sibling serverless instances receive it immediately.
    */
   async publishCommand(
     record: ACStateRecord,
     actions: ACAction[]
   ): Promise<void> {
+    this.trackLatestRecord(record, actions)
     const deliveredCount = this.deliverToLocalSockets(record, actions)
 
     if (this.eventBus.isRealtime) {
@@ -414,16 +506,18 @@ export class DeviceHub implements CommandPublisher {
     record: ACStateRecord,
     actions: ACAction[]
   ): number {
+    this.trackLatestRecord(record, actions)
     const nowIso = new Date().toISOString()
     let deliveredCount = 0
 
     for (const dev of this.devices) {
       if (
         dev.ws.readyState === WebSocket.OPEN &&
-        record.version > dev.lastSentVersion
+        record.version > dev.lastAckedVersion
       ) {
         dev.lastSentVersion = record.version
-        this.sendJson(dev.ws, {
+        dev.lastSentAtMs = Date.now()
+        dev.sendInWsContext({
           type: 'command',
           serverTime: nowIso,
           version: record.version,
@@ -439,7 +533,8 @@ export class DeviceHub implements CommandPublisher {
   }
 
   private handleRemotePubSubEvent = (event: StatePubSubEvent): void => {
-    if (!event || event.instanceId === this.instanceId) {
+    if (!event || !event.record) return
+    if (event.instanceId === this.instanceId) {
       return // Already delivered in-memory on this instance
     }
     this.deliverToLocalSockets(event.record, event.actions ?? [])
@@ -459,9 +554,7 @@ export class DeviceHub implements CommandPublisher {
       record,
     }
     for (const admin of this.admins) {
-      if (admin.ws.readyState === WebSocket.OPEN) {
-        this.sendJson(admin.ws, payload)
-      }
+      admin.sendInWsContext(payload)
     }
   }
 
@@ -471,6 +564,8 @@ export class DeviceHub implements CommandPublisher {
       this.heartbeatTimer = setInterval(() => {
         for (const dev of this.devices) {
           if (!dev.isAlive) {
+            if (dev.retryTimer) clearInterval(dev.retryTimer)
+            if (dev.rotationTimer) clearTimeout(dev.rotationTimer)
             dev.ws.terminate()
             this.devices.delete(dev)
             continue
@@ -497,7 +592,7 @@ export class DeviceHub implements CommandPublisher {
     }
 
     // 2. Cross-instance sync: use realtime Redis Pub/Sub (0 polling when subscribed!),
-    //    with an automatic safety check ONLY if Pub/Sub is temporarily unsubscribed.
+    //    with an automatic DB check ONLY if Pub/Sub is temporarily unsubscribed.
     if (this.eventBus.isRealtime) {
       if (!this.unsubscribeBus) {
         this.unsubscribeBus = this.eventBus.subscribe(
@@ -530,14 +625,16 @@ export class DeviceHub implements CommandPublisher {
     }
     try {
       const record = await this.stateService.getRecord()
+      this.trackLatestRecord(record)
       let pushed = false
       for (const dev of this.devices) {
         if (
           dev.ws.readyState === WebSocket.OPEN &&
-          record.version > dev.lastSentVersion
+          record.version > dev.lastAckedVersion
         ) {
           dev.lastSentVersion = record.version
-          this.sendJson(dev.ws, {
+          dev.lastSentAtMs = Date.now()
+          dev.sendInWsContext({
             type: 'sync',
             serverTime: new Date().toISOString(),
             version: record.version,
@@ -571,12 +668,6 @@ export class DeviceHub implements CommandPublisher {
     }
   }
 
-  private sendJson(ws: WebSocket, payload: WSServerMessage): void {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload))
-    }
-  }
-
   getDiagnostics(): {
     deviceConnected: boolean
     connectedDevices: ConnectedDeviceMeta[]
@@ -586,7 +677,13 @@ export class DeviceHub implements CommandPublisher {
   } {
     return {
       deviceConnected: this.devices.size > 0,
-      connectedDevices: Array.from(this.devices).map((d) => ({ ...d.meta })),
+      connectedDevices: Array.from(this.devices).map((d) => ({
+        ...d.meta,
+        lastSentVersion: d.lastSentVersion,
+        lastAckedVersion: d.lastAckedVersion,
+        sendCount: d.sendCount,
+        lastSendError: d.lastSendError,
+      })),
       adminWatchers: this.admins.size,
       realtimePubSub: this.eventBus.isRealtime,
       pubsub: this.eventBus.getDiagnostics(),
@@ -606,6 +703,7 @@ export class DeviceHub implements CommandPublisher {
 
     for (const dev of this.devices) {
       if (dev.rotationTimer) clearTimeout(dev.rotationTimer)
+      if (dev.retryTimer) clearInterval(dev.retryTimer)
       dev.ws.close(1001, 'Server shutting down')
     }
     for (const admin of this.admins) {
