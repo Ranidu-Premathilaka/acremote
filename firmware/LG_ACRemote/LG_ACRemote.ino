@@ -30,12 +30,29 @@
 #include "state_store.h"
 #include "local_ui.h"
 #include "local_ui_icons.h"
+#include "cloud_probe.h"
 
-#define FIRMWARE_VERSION "2.1.1"
+#define FIRMWARE_VERSION "2.2.0"
 #define INTER_SIGNAL_GAP_MS 160
+
+static const unsigned long CLOUD_FAST_RECONNECT_MS = 2000UL;
+static const unsigned long CLOUD_INITIAL_BACKOFF_MS = 3000UL;
+static const unsigned long CLOUD_MAX_BACKOFF_MS = 30000UL;
+static const unsigned long CLOUD_WS_HANDSHAKE_TIMEOUT_MS = 8000UL;
+static const unsigned long LOCAL_UI_DEFER_MS = 10000UL;
+static const uint32_t CLOUD_DNS_TIMEOUT_MS = 2500UL;
+static const uint32_t CLOUD_TCP_TIMEOUT_MS = 2000UL;
+
+enum CloudConnState : uint8_t {
+    CLOUD_IDLE = 0,
+    CLOUD_PROBING,
+    CLOUD_WS_HANDSHAKE,
+    CLOUD_WS_CONNECTED
+};
 
 static WebSocketsClient webSocket;
 static ESP8266WebServer localServer(80);
+static CloudProbe cloudProbe;
 static char wsExtraHeaders[192];
 
 static PersistedACState localState;
@@ -43,6 +60,39 @@ static bool hasPersistedState = false;
 static bool wsConnected = false;
 static bool networkServicesStarted = false;
 static unsigned long lastWifiCheckMs = 0;
+
+static CloudConnState cloudState = CLOUD_IDLE;
+static unsigned long cloudWaitStartMs = 0;
+static unsigned long cloudWaitDurationMs = 0;
+static unsigned long cloudBackoffMs = CLOUD_INITIAL_BACKOFF_MS;
+static unsigned long cloudHandshakeStartMs = 0;
+static bool cloudWsAttempted = false;
+static unsigned long lastLocalUiActiveMs = 0;
+static bool hasLocalUiActivity = false;
+static bool pendingCloudReport = false;
+
+static void markLocalUiActivity() {
+    hasLocalUiActivity = true;
+    lastLocalUiActiveMs = millis();
+}
+
+static bool isLocalUiActive() {
+    return hasLocalUiActivity && (millis() - lastLocalUiActiveMs) < LOCAL_UI_DEFER_MS;
+}
+
+static void scheduleCloudRetry(bool fastReconnect) {
+    cloudState = CLOUD_IDLE;
+    cloudWaitStartMs = millis();
+    if (fastReconnect) {
+        cloudBackoffMs = CLOUD_INITIAL_BACKOFF_MS;
+        cloudWaitDurationMs = CLOUD_FAST_RECONNECT_MS;
+    } else {
+        cloudWaitDurationMs = cloudBackoffMs;
+        cloudBackoffMs = (cloudBackoffMs < (CLOUD_MAX_BACKOFF_MS / 2UL))
+            ? (cloudBackoffMs * 2UL)
+            : CLOUD_MAX_BACKOFF_MS;
+    }
+}
 
 // ----------------------------------------------------------------------------
 // Protocol Mapping Helpers
@@ -346,15 +396,23 @@ static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
 
 static void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
     switch (type) {
-        case WStype_DISCONNECTED:
-            if (wsConnected) {
+        case WStype_DISCONNECTED: {
+            bool wasConnected = wsConnected;
+            wsConnected = false;
+            if (wasConnected || cloudState == CLOUD_WS_CONNECTED) {
                 Serial.println(F("[WS] Disconnected — will reconnect"));
-                wsConnected = false;
+                scheduleCloudRetry(true);
+            } else if (cloudState == CLOUD_WS_HANDSHAKE) {
+                scheduleCloudRetry(false);
             }
             break;
+        }
 
         case WStype_CONNECTED:
             wsConnected = true;
+            cloudState = CLOUD_WS_CONNECTED;
+            cloudBackoffMs = CLOUD_INITIAL_BACKOFF_MS;
+            pendingCloudReport = false;
             Serial.printf("[WS] Connected to %s%s\n", WS_HOST, WS_PATH);
             sendHello();
             if (hasPersistedState && localState.localDirty) {
@@ -461,6 +519,7 @@ static void handleLocalStatePost() {
         }
     }
 
+    markLocalUiActivity();
     bool forceLight = doc["forceLight"] | false;
     bool forceHighCool = doc["forceHighCool"] | false;
 
@@ -473,7 +532,7 @@ static void handleLocalStatePost() {
     savePersistedState(localState);
 
     if (wsConnected) {
-        sendReportState();
+        pendingCloudReport = true;
     }
 
     sendLocalStateResponse(200);
@@ -481,6 +540,7 @@ static void handleLocalStatePost() {
 
 static void setupLocalWebServer() {
     localServer.on("/", HTTP_GET, []() {
+        markLocalUiActivity();
         localServer.send_P(200, PSTR("text/html; charset=utf-8"), LOCAL_UI_HTML);
     });
     localServer.on("/manifest.webmanifest", HTTP_GET, []() {
@@ -509,6 +569,7 @@ static void setupLocalWebServer() {
         localServer.send(302, F("text/plain"), F(""));
     });
     localServer.begin();
+    localServer.getServer().setNoDelay(true);
     MDNS.addService("http", "tcp", 80);
     Serial.printf("[LocalUI] Ready at http://%s/ and http://%s.local/\n",
         WiFi.localIP().toString().c_str(),
@@ -554,7 +615,8 @@ static void setupWebSocket() {
 
     webSocket.setExtraHeaders(wsExtraHeaders);
     webSocket.onEvent(onWebSocketEvent);
-    webSocket.setReconnectInterval(3000);
+    // Managed by CloudProbe + handleCloudConnection() so offline reconnects never stall loop()
+    webSocket.setReconnectInterval(60000UL);
     webSocket.enableHeartbeat(20000, 5000, 2);
 
 #if WS_USE_SSL
@@ -562,6 +624,83 @@ static void setupWebSocket() {
 #else
     webSocket.begin(WS_HOST, WS_PORT, WS_PATH);
 #endif
+
+    cloudState = CLOUD_IDLE;
+    cloudWaitStartMs = millis();
+    cloudWaitDurationMs = 0;
+    cloudBackoffMs = CLOUD_INITIAL_BACKOFF_MS;
+}
+
+static void handleCloudConnection() {
+    switch (cloudState) {
+        case CLOUD_WS_CONNECTED:
+            if (pendingCloudReport && wsConnected) {
+                pendingCloudReport = false;
+                sendReportState();
+            }
+            webSocket.loop();
+            break;
+
+        case CLOUD_IDLE:
+            if ((millis() - cloudWaitStartMs) < cloudWaitDurationMs) {
+                return;
+            }
+            if (!cloudProbe.start(WS_HOST, WS_PORT, CLOUD_DNS_TIMEOUT_MS, CLOUD_TCP_TIMEOUT_MS)) {
+                Serial.printf("[Cloud] Probe start failed — retrying in %lus\n", cloudBackoffMs / 1000UL);
+                scheduleCloudRetry(false);
+                return;
+            }
+            cloudState = CLOUD_PROBING;
+            break;
+
+        case CLOUD_PROBING: {
+            CloudProbe::Status st = cloudProbe.poll();
+            if (st == CloudProbe::PROBE_PENDING) {
+                return;
+            }
+            if (st == CloudProbe::PROBE_FAILED) {
+                Serial.printf("[Cloud] Unreachable — backing off %lus\n", cloudBackoffMs / 1000UL);
+                scheduleCloudRetry(false);
+                return;
+            }
+            if (st == CloudProbe::PROBE_REACHABLE) {
+                if (isLocalUiActive()) {
+                    cloudState = CLOUD_IDLE;
+                    cloudWaitStartMs = millis();
+                    cloudWaitDurationMs = 1000UL;
+                    return;
+                }
+                cloudState = CLOUD_WS_HANDSHAKE;
+                cloudHandshakeStartMs = millis();
+                cloudWsAttempted = false;
+            }
+            break;
+        }
+
+        case CLOUD_WS_HANDSHAKE:
+            if (!cloudWsAttempted) {
+                cloudWsAttempted = true;
+                webSocket.setReconnectInterval(0);
+                webSocket.loop();
+                webSocket.setReconnectInterval(60000UL);
+                if (cloudState != CLOUD_WS_HANDSHAKE) {
+                    return;
+                }
+            } else {
+                webSocket.loop();
+                if (cloudState != CLOUD_WS_HANDSHAKE) {
+                    return;
+                }
+                if ((millis() - cloudHandshakeStartMs) >= CLOUD_WS_HANDSHAKE_TIMEOUT_MS) {
+                    Serial.println(F("[WS] Handshake timed out — backing off"));
+                    webSocket.disconnect();
+                    if (cloudState == CLOUD_WS_HANDSHAKE) {
+                        scheduleCloudRetry(false);
+                    }
+                }
+            }
+            break;
+    }
 }
 
 void setup() {
@@ -631,8 +770,19 @@ void loop() {
         }
         ArduinoOTA.handle();
         localServer.handleClient();
-        webSocket.loop();
+        handleCloudConnection();
         return;
+    }
+
+    cloudProbe.reset();
+    if (wsConnected || cloudState != CLOUD_IDLE) {
+        wsConnected = false;
+        cloudState = CLOUD_IDLE;
+        webSocket.disconnect();
+        cloudWaitStartMs = millis();
+        cloudWaitDurationMs = 0;
+        cloudBackoffMs = CLOUD_INITIAL_BACKOFF_MS;
+        pendingCloudReport = false;
     }
 
     // Non-blocking WiFi recovery every 15 seconds (e.g. after power outage while router boots)

@@ -116,6 +116,8 @@ let st = {
   toggles: { swing: false, high_cool: false, light: true }
 };
 let busy = false;
+let fetching = false;
+let fetchCtrl = null;
 let toastTimer = null;
 
 function showToast(msg) {
@@ -160,23 +162,41 @@ function render(meta) {
 }
 
 async function fetchState() {
-  if (busy) return;
+  if (busy || fetching || document.hidden) return;
+  fetching = true;
+  const ctrl = new AbortController();
+  fetchCtrl = ctrl;
+  const timer = setTimeout(() => ctrl.abort(), 3500);
   try {
-    const r = await fetch('/api/state', { cache: 'no-store' });
+    const r = await fetch('/api/state', { cache: 'no-store', signal: ctrl.signal });
     if (!r.ok) return;
     const d = await r.json();
-    if (d.state) st = d.state;
-    render(d);
-  } catch (e) {}
+    if (!busy) {
+      if (d.state) st = d.state;
+      render(d);
+    }
+  } catch (e) {
+  } finally {
+    clearTimeout(timer);
+    if (fetchCtrl === ctrl) fetchCtrl = null;
+    fetching = false;
+  }
 }
 
 async function sendPatch(patch) {
+  if (fetchCtrl) {
+    fetchCtrl.abort();
+    fetchCtrl = null;
+  }
   busy = true;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
     const r = await fetch('/api/state', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch)
+      body: JSON.stringify(patch),
+      signal: ctrl.signal
     });
     const d = await r.json();
     if (d.state) st = d.state;
@@ -185,6 +205,7 @@ async function sendPatch(patch) {
   } catch (e) {
     showToast('Failed to reach ESP8266');
   } finally {
+    clearTimeout(timer);
     busy = false;
   }
 }
@@ -212,6 +233,9 @@ function pulseLight() {
 
 fetchState();
 setInterval(fetchState, 4000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) fetchState();
+});
 
 let deferredPrompt = null;
 window.addEventListener('beforeinstallprompt', (e) => {
@@ -264,7 +288,7 @@ static const char LOCAL_UI_MANIFEST[] PROGMEM = R"rawliteral({
   ]
 })rawliteral";
 
-static const char LOCAL_UI_SW_JS[] PROGMEM = R"rawliteral(const CACHE = 'lg-ac-local-v1';
+static const char LOCAL_UI_SW_JS[] PROGMEM = R"rawliteral(const CACHE = 'lg-ac-local-v2';
 self.addEventListener('install', (e) => {
   self.skipWaiting();
   e.waitUntil(
@@ -272,15 +296,31 @@ self.addEventListener('install', (e) => {
   );
 });
 self.addEventListener('activate', (e) => {
-  e.waitUntil(self.clients.claim());
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
 });
 self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET') {
+    return;
+  }
   const url = new URL(e.request.url);
   if (url.pathname.startsWith('/api/')) {
     return;
   }
   e.respondWith(
-    fetch(e.request).catch(() => caches.match(e.request))
+    caches.match(e.request).then((cached) => {
+      const net = fetch(e.request).then((res) => {
+        if (res && res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put(e.request, copy)).catch(() => {});
+        }
+        return res;
+      }).catch(() => cached);
+      return cached || net;
+    })
   );
 });
 )rawliteral";
