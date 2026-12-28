@@ -1,20 +1,19 @@
 import assert from 'node:assert/strict'
 import type { AddressInfo } from 'node:net'
 import { afterEach, describe, it } from 'node:test'
-import { WebSocket } from 'ws'
 import type { AppConfig } from '../src/config/index.js'
 import {
   type ACRemoteServerBundle,
   createACRemoteServer,
 } from '../src/createServer.js'
+import {
+  type MqttPublishRequest,
+  resolveEmqxPublishUrl,
+} from '../src/modules/mqtt/index.js'
 import { MemoryStorageAdapter } from '../src/modules/storage/memoryAdapter.js'
 import { TieredStorageAdapter } from '../src/modules/storage/tieredAdapter.js'
-import type {
-  KVStorageAdapter,
-  StateEventBus,
-  StatePubSubEvent,
-} from '../src/modules/storage/types.js'
-import type { WSServerMessage } from '../src/shared/protocol.js'
+import type { KVStorageAdapter } from '../src/modules/storage/types.js'
+import type { MqttDesiredPayload } from '../src/shared/protocol.js'
 
 const TEST_CONFIG: AppConfig = {
   port: 0,
@@ -24,7 +23,6 @@ const TEST_CONFIG: AppConfig = {
     password: 'super-secret-admin-pass',
   },
   jwtSecret: 'test-jwt-secret-key-0123456789abcdef',
-  deviceSecretKey: 'test-esp8266-device-secret',
   oauth: {
     clientId: 'google-home-client',
     clientSecret: 'test-google-oauth-secret',
@@ -35,18 +33,33 @@ const TEST_CONFIG: AppConfig = {
   storage: {
     blobAccess: 'public',
   },
+  mqtt: {
+    apiUrl: 'https://test.emqxsl.com:8443/api/v5',
+    appId: 'test-app-id',
+    appSecret: 'test-app-secret',
+    webhookSecret: 'test-mqtt-webhook-secret',
+    topicPrefix: 'acremote',
+    deviceId: 'esp8266-lg-ac',
+  },
 }
 
 async function startTestServer(
   sharedStorage?: KVStorageAdapter,
-  sharedEventBus?: StateEventBus
-): Promise<{ bundle: ACRemoteServerBundle; baseUrl: string; wsUrl: string }> {
+  configOverride?: AppConfig
+): Promise<{
+  bundle: ACRemoteServerBundle
+  baseUrl: string
+  published: MqttPublishRequest[]
+}> {
   const storage =
     sharedStorage ?? new MemoryStorageAdapter({ persistFilePath: null })
+  const published: MqttPublishRequest[] = []
   const bundle = createACRemoteServer({
-    config: TEST_CONFIG,
+    config: configOverride ?? TEST_CONFIG,
     storage,
-    ...(sharedEventBus ? { eventBus: sharedEventBus } : {}),
+    mqttTransport: async (req) => {
+      published.push(req)
+    },
   })
 
   await new Promise<void>((resolve) => {
@@ -54,46 +67,35 @@ async function startTestServer(
   })
   const addr = bundle.server.address() as AddressInfo
   const baseUrl = `http://127.0.0.1:${addr.port}`
-  const wsUrl = `ws://127.0.0.1:${addr.port}/ws`
-  return { bundle, baseUrl, wsUrl }
+  return { bundle, baseUrl, published }
 }
 
-function waitForWsMessage(
-  ws: WebSocket,
-  predicate: (msg: WSServerMessage) => boolean,
-  timeoutMs = 3000
-): Promise<WSServerMessage> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      cleanup()
-      reject(new Error('Timed out waiting for matching WebSocket message'))
-    }, timeoutMs)
+async function signInAdmin(baseUrl: string): Promise<string> {
+  const signInRes = await fetch(`${baseUrl}/api/auth/signin`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: TEST_CONFIG.admin.email,
+      password: TEST_CONFIG.admin.password,
+    }),
+  })
+  assert.equal(signInRes.status, 200)
+  const signInBody = (await signInRes.json()) as { token: string }
+  return signInBody.token
+}
 
-    const onMessage = (raw: Buffer | ArrayBuffer | Buffer[]) => {
-      try {
-        const parsed = JSON.parse(raw.toString()) as WSServerMessage
-        if (predicate(parsed)) {
-          cleanup()
-          resolve(parsed)
-        }
-      } catch {
-        // Ignore malformed
-      }
-    }
-
-    const onError = (err: Error) => {
-      cleanup()
-      reject(err)
-    }
-
-    const cleanup = () => {
-      clearTimeout(timer)
-      ws.off('message', onMessage)
-      ws.off('error', onError)
-    }
-
-    ws.on('message', onMessage)
-    ws.on('error', onError)
+async function postWebhook(
+  baseUrl: string,
+  body: Record<string, unknown>,
+  secret = TEST_CONFIG.mqtt.webhookSecret
+): Promise<Response> {
+  return fetch(`${baseUrl}/api/mqtt/webhook`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Webhook-Secret': secret,
+    },
+    body: JSON.stringify(body),
   })
 }
 
@@ -163,7 +165,7 @@ async function completeOAuthFlow(baseUrl: string): Promise<{
   }
 }
 
-describe('AC Remote v2 Redesign End-to-End Suite', () => {
+describe('AC Remote Serverless MQTT End-to-End Suite', () => {
   const activeBundles: ACRemoteServerBundle[] = []
 
   afterEach(async () => {
@@ -173,7 +175,22 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
     }
   })
 
-  it('blocks unauthenticated and forged-token access to / (fixing async auth bypass)', async () => {
+  it('normalizes EMQX publish API URLs cleanly', () => {
+    assert.equal(
+      resolveEmqxPublishUrl('https://abc.emqxsl.com:8443'),
+      'https://abc.emqxsl.com:8443/api/v5/publish'
+    )
+    assert.equal(
+      resolveEmqxPublishUrl('https://abc.emqxsl.com:8443/api/v5/'),
+      'https://abc.emqxsl.com:8443/api/v5/publish'
+    )
+    assert.equal(
+      resolveEmqxPublishUrl('https://abc.emqxsl.com:8443/api/v5/publish'),
+      'https://abc.emqxsl.com:8443/api/v5/publish'
+    )
+  })
+
+  it('blocks unauthenticated and forged-token access to /, and serves polling dashboard', async () => {
     const { bundle, baseUrl } = await startTestServer()
     activeBundles.push(bundle)
 
@@ -208,6 +225,10 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
     assert.equal(homeRes.status, 200)
     const html = await homeRes.text()
     assert.ok(html.includes('AC Remote Status'))
+    assert.ok(html.includes('/api/status'))
+    assert.ok(html.includes('/api/mqtt/webhook'))
+    assert.ok(!html.includes('new WebSocket('))
+    assert.ok(!html.includes('/ws?role=admin'))
   })
 
   it('supports idempotent non-rotating OAuth2 refresh_token exchanges', async () => {
@@ -216,7 +237,6 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
 
     const { refreshToken } = await completeOAuthFlow(baseUrl)
 
-    // Refresh twice with the same refresh_token (simulating Google Home retry)
     for (let attempt = 0; attempt < 2; attempt++) {
       const res = await fetch(`${baseUrl}/oauth/token`, {
         method: 'POST',
@@ -285,7 +305,7 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
       19
     )
 
-    // Shut down Instance 1 completely (simulating Vercel scale-to-zero after 5 mins)
+    // Shut down Instance 1 completely (simulating Vercel scale-to-zero)
     await inst1.bundle.close()
     activeBundles.pop()
 
@@ -320,8 +340,7 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
     assert.equal(acState.thermostatMode, 'dry')
     assert.equal(acState.thermostatTemperatureSetpoint, 19)
 
-    // Turn AC OFF, verify thermostatMode reports 'off' while preserving 19°C setpoint,
-    // then turn back ON and verify 'dry' mode and 19°C are restored!
+    // Turn AC OFF then back ON -> preserves 'dry' mode and 19°C
     await fetch(`${inst2.baseUrl}/fulfillment`, {
       method: 'POST',
       headers: {
@@ -388,59 +407,11 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
     )
   })
 
-  it('pushes Google Home commands in real time over WebSockets to ESP8266 and syncs ACKs + reconnects', async () => {
-    const { bundle, baseUrl, wsUrl } = await startTestServer()
+  it('publishes retained QoS 1 desired state on Google Home EXECUTE and records up/ack via webhook', async () => {
+    const { bundle, baseUrl, published } = await startTestServer()
     activeBundles.push(bundle)
 
     const { accessToken } = await completeOAuthFlow(baseUrl)
-
-    // 1. Unauthorized WebSocket upgrade is rejected with 401
-    const rejectedStatusCode = await new Promise<number>((resolve, reject) => {
-      const badWs = new WebSocket(wsUrl, {
-        headers: { 'X-Device-Secret': 'wrong-secret' },
-      })
-      badWs.on('open', () => reject(new Error('Should not have opened')))
-      badWs.on('error', () => {
-        // Expected when upgrade is rejected
-      })
-      badWs.on('unexpected-response', (_req, res) => {
-        res.resume()
-        resolve(res.statusCode ?? 0)
-      })
-    })
-    assert.equal(rejectedStatusCode, 401)
-
-    // 2. Authorized ESP8266 connects and receives `welcome` immediately
-    const deviceWs = new WebSocket(wsUrl, {
-      headers: {
-        'X-Device-Secret': TEST_CONFIG.deviceSecretKey,
-        'X-Device-Id': 'esp8266-test-node',
-      },
-    })
-
-    const welcomeMsg = await waitForWsMessage(
-      deviceWs,
-      (m) => m.type === 'welcome'
-    )
-    assert.equal(welcomeMsg.type, 'welcome')
-    assert.equal(welcomeMsg.version, 1)
-
-    // Send ESP8266 hello + initial ACK
-    deviceWs.send(
-      JSON.stringify({
-        type: 'hello',
-        deviceId: 'esp8266-test-node',
-        firmwareVersion: '2.0.0',
-        appliedVersion: welcomeMsg.version,
-        rssi: -58,
-      })
-    )
-
-    // 3. Trigger Google Home EXECUTE (Turn ON + 18°C + Low Fan + Swing ON)
-    const commandPromise = waitForWsMessage(
-      deviceWs,
-      (m) => m.type === 'command'
-    )
 
     const execRes = await fetch(`${baseUrl}/fulfillment`, {
       method: 'POST',
@@ -449,7 +420,7 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
         Authorization: `Bearer ${accessToken}`,
       },
       body: JSON.stringify({
-        requestId: 'req-ws-push-1',
+        requestId: 'req-mqtt-exec',
         inputs: [
           {
             intent: 'action.devices.EXECUTE',
@@ -465,15 +436,11 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
                     {
                       command:
                         'action.devices.commands.ThermostatTemperatureSetpoint',
-                      params: { thermostatTemperatureSetpoint: 18 },
-                    },
-                    {
-                      command: 'action.devices.commands.SetFanSpeed',
-                      params: { fanSpeed: 'low_key' },
+                      params: { thermostatTemperatureSetpoint: 20 },
                     },
                     {
                       command: 'action.devices.commands.SetToggles',
-                      params: { updateToggleSettings: { swing: true } },
+                      params: { updateToggleSettings: { light: false } },
                     },
                   ],
                 },
@@ -484,75 +451,130 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
       }),
     })
     assert.equal(execRes.status, 200)
+    assert.equal(published.length, 1)
 
-    // 4. Verify ESP8266 received instant WebSocket push without polling
-    const pushed = await commandPromise
-    assert.equal(pushed.type, 'command')
-    assert.equal(pushed.version, 2)
-    assert.equal(pushed.state.on, true)
-    assert.equal(pushed.state.temperature, 18)
-    assert.equal(pushed.state.fanSpeed, 'low_key')
-    assert.equal(pushed.state.toggles.swing, true)
+    const msg = published[0]
+    assert.equal(msg.topic, 'acremote/esp8266-lg-ac/down/desired')
+    assert.equal(msg.qos, 1)
+    assert.equal(msg.retain, true)
+    assert.equal(msg.payload_encoding, 'plain')
 
-    // ESP8266 sends ACK
-    deviceWs.send(JSON.stringify({ type: 'ack', version: pushed.version }))
-    await new Promise((r) => setTimeout(r, 40))
+    const parsed = JSON.parse(msg.payload) as MqttDesiredPayload
+    assert.equal(parsed.version, 2)
+    assert.equal(parsed.updatedBy, 'google-home')
+    assert.equal(parsed.state.on, true)
+    assert.equal(parsed.state.temperature, 20)
+    assert.equal(parsed.state.toggles.light, false)
+    assert.ok(parsed.actions.some((a) => a.type === 'toggle' && a.name === 'light'))
 
-    const statusRes = await fetch(`${baseUrl}/api/status`, {
-      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
+    // Simulate EMQX Rule 1 webhook for up/ack
+    const ackRes = await postWebhook(baseUrl, {
+      clientid: 'esp8266-lg-ac',
+      topic: 'acremote/esp8266-lg-ac/up/ack',
+      payload: JSON.stringify({ version: 2, rssi: -58 }),
+      timestamp: Date.now(),
     })
-    const statusJson = (await statusRes.json()) as any
-    assert.equal(statusJson.ac.version, 2)
-    assert.equal(statusJson.ac.lastAckedVersion, 2)
-    assert.equal(statusJson.hub.deviceConnected, true)
+    assert.equal(ackRes.status, 200)
 
-    // 5. Disconnect ESP8266, issue command while offline, reconnect & verify pendingSync catch-up!
-    deviceWs.close()
-    await new Promise((r) => setTimeout(r, 40))
+    const adminToken = await signInAdmin(baseUrl)
+    const statusRes = await fetch(`${baseUrl}/api/status`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    })
+    assert.equal(statusRes.status, 200)
+    const statusBody = (await statusRes.json()) as any
+    assert.equal(statusBody.ac.version, 2)
+    assert.equal(statusBody.ac.lastAckedVersion, 2)
+    assert.equal(statusBody.deviceConnected, true)
+    assert.equal(statusBody.presence.rssi, -58)
+    assert.equal(statusBody.mqtt.configured, true)
+    assert.equal(statusBody.mqtt.publishCount, 1)
+  })
 
-    await fetch(`${baseUrl}/fulfillment`, {
+  it('rejects MQTT webhook requests with missing or invalid X-Webhook-Secret, and fails closed when unconfigured', async () => {
+    const { bundle, baseUrl } = await startTestServer()
+    activeBundles.push(bundle)
+
+    const noHeaderRes = await fetch(`${baseUrl}/api/mqtt/webhook`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${accessToken}`,
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        requestId: 'req-while-offline',
-        inputs: [
-          {
-            intent: 'action.devices.EXECUTE',
-            payload: {
-              commands: [
-                {
-                  devices: [{ id: 'ac-unit-123' }],
-                  execution: [
-                    {
-                      command:
-                        'action.devices.commands.ThermostatTemperatureSetpoint',
-                      params: { thermostatTemperatureSetpoint: 25 },
-                    },
-                  ],
-                },
-              ],
-            },
-          },
-        ],
+        event: 'client.connected',
+        clientid: 'esp8266-lg-ac',
       }),
     })
+    assert.equal(noHeaderRes.status, 401)
 
-    const reconnectedWs = new WebSocket(wsUrl, {
-      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
-    })
-    const catchupWelcome = await waitForWsMessage(
-      reconnectedWs,
-      (m) => m.type === 'welcome'
+    const wrongRes = await postWebhook(
+      baseUrl,
+      { event: 'client.connected', clientid: 'esp8266-lg-ac' },
+      'wrong-secret'
     )
-    assert.equal(catchupWelcome.type, 'welcome')
-    assert.equal(catchupWelcome.version, 3)
-    assert.equal(catchupWelcome.pendingSync, true)
-    assert.equal(catchupWelcome.state.temperature, 25)
+    assert.equal(wrongRes.status, 401)
 
-    reconnectedWs.close()
+    // /api/status must reject legacy X-Device-Secret headers (including old default secret)
+    const legacyStatusRes = await fetch(`${baseUrl}/api/status`, {
+      headers: { 'X-Device-Secret': 'your-secret-key-change-this' },
+    })
+    assert.equal(legacyStatusRes.status, 401)
+
+    // Webhook must fail closed when MQTT_WEBHOOK_SECRET is unset/empty
+    const unconfigured = await startTestServer(undefined, {
+      ...TEST_CONFIG,
+      mqtt: { ...TEST_CONFIG.mqtt, webhookSecret: '' },
+    })
+    activeBundles.push(unconfigured.bundle)
+    const emptySecretRes = await postWebhook(
+      unconfigured.baseUrl,
+      { event: 'client.connected', clientid: 'esp8266-lg-ac' },
+      ''
+    )
+    assert.equal(emptySecretRes.status, 401)
+    const oldDefaultRes = await postWebhook(
+      unconfigured.baseUrl,
+      { event: 'client.connected', clientid: 'esp8266-lg-ac' },
+      'your-secret-key-change-this'
+    )
+    assert.equal(oldDefaultRes.status, 401)
+  })
+
+  it('persists MQTT client connected/disconnected presence across serverless instances', async () => {
+    const sharedStorage = new MemoryStorageAdapter({ persistFilePath: null })
+
+    const inst1 = await startTestServer(sharedStorage)
+    activeBundles.push(inst1.bundle)
+
+    const connRes = await postWebhook(inst1.baseUrl, {
+      event: 'client.connected',
+      clientid: 'esp8266-lg-ac',
+      timestamp: '2026-12-28T10:00:00.000Z',
+    })
+    assert.equal(connRes.status, 200)
+
+    await inst1.bundle.close()
+    activeBundles.pop()
+
+    const inst2 = await startTestServer(sharedStorage)
+    activeBundles.push(inst2.bundle)
+
+    const health1 = (await (await fetch(`${inst2.baseUrl}/healthz`)).json()) as any
+    assert.equal(health1.deviceConnected, true)
+    assert.equal(health1.mqttConfigured, true)
+
+    const discRes = await postWebhook(inst2.baseUrl, {
+      event: 'client.disconnected',
+      clientid: 'esp8266-lg-ac',
+      reason: 'keepalive_timeout',
+      timestamp: '2026-12-28T10:05:00.000Z',
+    })
+    assert.equal(discRes.status, 200)
+
+    const adminToken = await signInAdmin(inst2.baseUrl)
+    const statusRes = await fetch(`${inst2.baseUrl}/api/status`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    })
+    const statusBody = (await statusRes.json()) as any
+    assert.equal(statusBody.deviceConnected, false)
+    assert.equal(statusBody.presence.disconnectReason, 'keepalive_timeout')
   })
 
   it('snaps Google Home ±0.5°C dial steps to full ±1°C integers in both directions', async () => {
@@ -561,7 +583,7 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
 
     const { accessToken } = await completeOAuthFlow(baseUrl)
 
-    // Default starts at 24°C. Single '-' tap in Google Home app sends 23.5 -> should snap down to 23°C!
+    // Default starts at 24°C. Single '-' tap sends 23.5 -> snaps down to 23°C
     const downRes = await fetch(`${baseUrl}/fulfillment`, {
       method: 'POST',
       headers: {
@@ -597,7 +619,7 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
       23
     )
 
-    // From 23°C, single '+' tap in Google Home app sends 23.5 -> should snap up to 24°C!
+    // From 23°C, single '+' tap sends 23.5 -> snaps up to 24°C
     const upRes = await fetch(`${baseUrl}/fulfillment`, {
       method: 'POST',
       headers: {
@@ -644,7 +666,6 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
 
     const { accessToken, refreshToken } = await completeOAuthFlow(inst1.baseUrl)
 
-    // Turn AC ON to 21°C via Google Home
     const execRes = await fetch(`${inst1.baseUrl}/fulfillment`, {
       method: 'POST',
       headers: {
@@ -680,12 +701,11 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
     })
     assert.equal(execRes.status, 200)
 
-    // Ensure background L2 Blob writes completed before closing
     await tiered.flushPendingWrites()
     await inst1.bundle.close()
     activeBundles.pop()
 
-    // Simulate RAM-only Redis Cloud restarting and losing 100% of its keys!
+    // Simulate RAM-only Redis restarting and losing 100% of its keys
     fastL1 = new MemoryStorageAdapter({ persistFilePath: null })
     assert.equal(await fastL1.get('state:ac-unit-123'), null)
 
@@ -693,7 +713,6 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
     const inst2 = await startTestServer(tiered)
     activeBundles.push(inst2.bundle)
 
-    // 1. OAuth refresh token STILL works via Read-Through from durable L2 Blob!
     const refreshRes = await fetch(`${inst2.baseUrl}/oauth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -709,7 +728,6 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
       access_token: string
     }
 
-    // 2. AC State STILL reports ON at 21°C via Read-Through from durable L2 Blob!
     const queryRes = await fetch(`${inst2.baseUrl}/fulfillment`, {
       method: 'POST',
       headers: {
@@ -734,130 +752,35 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
       21
     )
 
-    // 3. Verify L1 Redis was automatically re-warmed in the background!
     await tiered.flushPendingWrites()
     const rewarmed = await fastL1.get<any>('state:ac-unit-123')
     assert.ok(rewarmed)
     assert.equal(rewarmed.state.temperature, 21)
   })
 
-  it('delivers commands across separate serverless instances immediately via Pub/Sub with zero polling', async () => {
-    const sharedStorage = new MemoryStorageAdapter({ persistFilePath: null })
-
-    // Shared in-memory Pub/Sub bus simulating Redis SUBSCRIBE / PUBLISH across two instances
-    const subscribers = new Set<(ev: StatePubSubEvent) => void>()
-    const createInstanceBus = (): StateEventBus => ({
-      isRealtime: true,
-      async publish(event: StatePubSubEvent) {
-        for (const sub of subscribers) {
-          sub(event)
-        }
-      },
-      subscribe(handler: (ev: StatePubSubEvent) => void) {
-        subscribers.add(handler)
-        return () => subscribers.delete(handler)
-      },
-      getDiagnostics() {
-        return {
-          isRealtime: true,
-          subscribed: subscribers.size > 0,
-          publishedCount: 0,
-          receivedCount: 0,
-          lastError: null,
-        }
-      },
-      async close() {},
-    })
-
-    // Instance A holds the ESP8266 WebSocket connection
-    const instA = await startTestServer(sharedStorage, createInstanceBus())
-    activeBundles.push(instA.bundle)
-
-    // Instance B receives the Google Home HTTP webhook
-    const instB = await startTestServer(sharedStorage, createInstanceBus())
-    activeBundles.push(instB.bundle)
-
-    const { accessToken } = await completeOAuthFlow(instB.baseUrl)
-
-    const deviceWs = new WebSocket(instA.wsUrl, {
-      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
-    })
-    await waitForWsMessage(deviceWs, (m) => m.type === 'welcome')
-
-    // Send EXECUTE to Instance B while ESP8266 is connected to Instance A!
-    const cmdPromise = waitForWsMessage(deviceWs, (m) => m.type === 'command')
-
-    const execRes = await fetch(`${instB.baseUrl}/fulfillment`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify({
-        requestId: 'req-cross-instance-pubsub',
-        inputs: [
-          {
-            intent: 'action.devices.EXECUTE',
-            payload: {
-              commands: [
-                {
-                  devices: [{ id: 'ac-unit-123' }],
-                  execution: [
-                    {
-                      command: 'action.devices.commands.OnOff',
-                      params: { on: true },
-                    },
-                    {
-                      command:
-                        'action.devices.commands.ThermostatTemperatureSetpoint',
-                      params: { thermostatTemperatureSetpoint: 20 },
-                    },
-                  ],
-                },
-              ],
-            },
-          },
-        ],
-      }),
-    })
-    assert.equal(execRes.status, 200)
-
-    const pushed = await cmdPromise
-    assert.equal(pushed.type, 'command')
-    assert.equal(pushed.state.on, true)
-    assert.equal(pushed.state.temperature, 20)
-
-    deviceWs.close()
-  })
-
-  it('fast-forwards server version after DB wipe when ESP8266 reports higher EEPROM appliedVersion', async () => {
-    const { bundle, baseUrl, wsUrl } = await startTestServer()
+  it('fast-forwards server version after DB wipe on up/hello and republishes pending desired state', async () => {
+    const { bundle, baseUrl, published } = await startTestServer()
     activeBundles.push(bundle)
 
     const { accessToken } = await completeOAuthFlow(baseUrl)
 
-    // ESP8266 connects to a freshly wiped server (v1) while its EEPROM still has appliedVersion = 42
-    const deviceWs = new WebSocket(wsUrl, {
-      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
-    })
-    await waitForWsMessage(deviceWs, (m) => m.type === 'welcome')
-
-    deviceWs.send(
-      JSON.stringify({
-        type: 'hello',
-        deviceId: 'esp8266-ac',
-        firmwareVersion: '2.0.1',
+    // Fresh DB starts at v1; ESP8266 reports EEPROM appliedVersion = 42
+    const helloRes = await postWebhook(baseUrl, {
+      clientid: 'esp8266-lg-ac',
+      topic: 'acremote/esp8266-lg-ac/up/hello',
+      payload: JSON.stringify({
+        deviceId: 'esp8266-lg-ac',
+        firmwareVersion: '3.0.0',
         appliedVersion: 42,
         rssi: -55,
-      })
-    )
+      }),
+    })
+    assert.equal(helloRes.status, 200)
+    const helloBody = (await helloRes.json()) as any
+    assert.equal(helloBody.version, 42)
+    assert.equal(helloBody.lastAckedVersion, 42)
 
-    // Wait briefly for hello reconciliation to persist v42
-    await new Promise((r) => setTimeout(r, 50))
-
-    // Next Google Home command must bump to v43 (> 42) and deliver immediately!
-    const cmdPromise = waitForWsMessage(deviceWs, (m) => m.type === 'command')
-
+    // Next Google Home command must bump to v43 (> 42) and publish retained state
     const execRes = await fetch(`${baseUrl}/fulfillment`, {
       method: 'POST',
       headers: {
@@ -892,46 +815,50 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
       }),
     })
     assert.equal(execRes.status, 200)
+    assert.equal(published.length, 1)
+    const desired = JSON.parse(published[0].payload) as MqttDesiredPayload
+    assert.equal(desired.version, 43)
 
-    const pushed = await cmdPromise
-    assert.equal(pushed.type, 'command')
-    assert.equal(pushed.version, 43)
-    assert.equal(pushed.state.on, true)
-    assert.equal(pushed.state.temperature, 22)
+    // Simulate pending command while DB was wiped: device reports appliedVersion = 50 while v43 is un-ACKed
+    const helloPendingRes = await postWebhook(baseUrl, {
+      clientid: 'esp8266-lg-ac',
+      topic: 'acremote/esp8266-lg-ac/up/hello',
+      payload: JSON.stringify({
+        deviceId: 'esp8266-lg-ac',
+        firmwareVersion: '3.0.0',
+        appliedVersion: 50,
+        rssi: -54,
+      }),
+    })
+    assert.equal(helloPendingRes.status, 200)
+    assert.equal(published.length, 2)
+    const republished = JSON.parse(published[1].payload) as MqttDesiredPayload
+    assert.equal(republished.version, 51)
 
-    // Device ACKs v43 -> status must show v43 ACKed (not stuck on Pending ACK!)
-    deviceWs.send(JSON.stringify({ type: 'ack', version: 43 }))
-    await new Promise((r) => setTimeout(r, 50))
-
+    const adminToken = await signInAdmin(baseUrl)
     const statusRes = await fetch(`${baseUrl}/api/status`, {
-      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
+      headers: { Authorization: `Bearer ${adminToken}` },
     })
     const statusBody = (await statusRes.json()) as any
-    assert.equal(statusBody.ac.version, 43)
-    assert.equal(statusBody.ac.lastAckedVersion, 43)
-
-    deviceWs.close()
+    assert.equal(statusBody.presence.firmwareVersion, '3.0.0')
+    assert.equal(statusBody.presence.rssi, -54)
+    assert.equal(statusBody.ac.version, 51)
+    assert.equal(statusBody.ac.lastAckedVersion, 50)
   })
 
-  it('accepts offline local UI report_state from ESP8266, marks it ACKed, replies state_accepted, and syncs to Google Home QUERY', async () => {
-    const { bundle, baseUrl, wsUrl } = await startTestServer()
+  it('handles up/report_state by syncing Google Home QUERY and republishing retained state with acceptedReportId', async () => {
+    const { bundle, baseUrl, published } = await startTestServer()
     activeBundles.push(bundle)
 
     const { accessToken } = await completeOAuthFlow(baseUrl)
 
-    const deviceWs = new WebSocket(wsUrl, {
-      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
-    })
-    await waitForWsMessage(deviceWs, (m) => m.type === 'welcome')
-
-    // ESP8266 reports state changed locally via LAN UI while internet was down
-    const acceptedPromise = waitForWsMessage(
-      deviceWs,
-      (m) => m.type === 'state_accepted'
-    )
-    deviceWs.send(
-      JSON.stringify({
-        type: 'report_state',
+    // 1. Report changed local UI state
+    const reportRes = await postWebhook(baseUrl, {
+      clientid: 'esp8266-lg-ac',
+      topic: 'acremote/esp8266-lg-ac/up/report_state',
+      payload: JSON.stringify({
+        reportId: 7,
+        rssi: -61,
         state: {
           on: true,
           mode: 'dry',
@@ -939,23 +866,50 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
           fanSpeed: 'low_key',
           toggles: { swing: true, high_cool: false, light: false },
         },
-      })
-    )
+      }),
+    })
+    assert.equal(reportRes.status, 200)
+    const reportBody = (await reportRes.json()) as any
+    assert.equal(reportBody.version, 2)
+    assert.equal(reportBody.acceptedReportId, 7)
 
-    const accepted = await acceptedPromise
-    assert.equal(accepted.type, 'state_accepted')
-    assert.equal(accepted.version, 2)
+    assert.equal(published.length, 1)
+    assert.equal(published[0].retain, true)
+    const desired1 = JSON.parse(published[0].payload) as MqttDesiredPayload
+    assert.equal(desired1.version, 2)
+    assert.equal(desired1.updatedBy, 'device')
+    assert.equal(desired1.acceptedReportId, 7)
 
-    // Admin status must show v2 already ACKed (never Pending ACK)
+    // 2. Duplicate/unchanged report MUST still republish acceptedReportId so ESP8266 clears localDirty
+    const dupRes = await postWebhook(baseUrl, {
+      clientid: 'esp8266-lg-ac',
+      topic: 'acremote/esp8266-lg-ac/up/report_state',
+      payload: JSON.stringify({
+        reportId: 8,
+        state: {
+          on: true,
+          mode: 'dry',
+          temperature: 21,
+          fanSpeed: 'low_key',
+          toggles: { swing: true, high_cool: false, light: false },
+        },
+      }),
+    })
+    assert.equal(dupRes.status, 200)
+    assert.equal(published.length, 2)
+    const desired2 = JSON.parse(published[1].payload) as MqttDesiredPayload
+    assert.equal(desired2.acceptedReportId, 8)
+
+    // 3. Status shows v2 ACKed and Google Home QUERY matches reported local state
+    const adminToken = await signInAdmin(baseUrl)
     const statusRes = await fetch(`${baseUrl}/api/status`, {
-      headers: { 'X-Device-Secret': TEST_CONFIG.deviceSecretKey },
+      headers: { Authorization: `Bearer ${adminToken}` },
     })
     const statusBody = (await statusRes.json()) as any
     assert.equal(statusBody.ac.version, 2)
     assert.equal(statusBody.ac.lastAckedVersion, 2)
     assert.equal(statusBody.ac.updatedBy, 'device')
 
-    // Google Home QUERY must immediately reflect the local offline change
     const queryRes = await fetch(`${baseUrl}/fulfillment`, {
       method: 'POST',
       headers: {
@@ -980,7 +934,5 @@ describe('AC Remote v2 Redesign End-to-End Suite', () => {
     assert.equal(devState.currentFanSpeedSetting, 'low_key')
     assert.equal(devState.currentToggleSettings.swing, true)
     assert.equal(devState.currentToggleSettings.light, false)
-
-    deviceWs.close()
   })
 })

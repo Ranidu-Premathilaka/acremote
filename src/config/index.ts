@@ -56,7 +56,6 @@ export interface AppConfig {
     password: string
   }
   jwtSecret: string
-  deviceSecretKey: string
   oauth: {
     clientId: string
     clientSecret: string
@@ -69,14 +68,17 @@ export interface AppConfig {
     blobToken?: string
     blobAccess: 'public' | 'private'
   }
+  mqtt: {
+    apiUrl?: string
+    appId?: string
+    appSecret?: string
+    webhookSecret: string
+    topicPrefix: string
+    deviceId: string
+  }
 }
 
 export function getConfig(): AppConfig {
-  const deviceSecret =
-    process.env.DEVICE_SECRET_KEY ||
-    process.env.TASK_SECRET_KEY ||
-    'your-secret-key-change-this'
-
   return {
     port: Number(process.env.PORT || 3000),
     nodeEnv: process.env.NODE_ENV || 'development',
@@ -86,7 +88,6 @@ export function getConfig(): AppConfig {
     },
     jwtSecret:
       process.env.JWT_SECRET || 'your-secret-key-change-this-in-production',
-    deviceSecretKey: deviceSecret,
     oauth: {
       clientId: process.env.OAUTH_CLIENT_ID || 'google-home-client',
       clientSecret:
@@ -102,6 +103,20 @@ export function getConfig(): AppConfig {
       blobToken: process.env.BLOB_READ_WRITE_TOKEN,
       blobAccess:
         process.env.BLOB_ACCESS === 'private' ? 'private' : 'public',
+    },
+    mqtt: {
+      apiUrl: process.env.MQTT_API_URL?.trim() || undefined,
+      appId: process.env.MQTT_API_APP_ID?.trim() || undefined,
+      appSecret: process.env.MQTT_API_APP_SECRET?.trim() || undefined,
+      webhookSecret: process.env.MQTT_WEBHOOK_SECRET?.trim() || '',
+      topicPrefix:
+        (process.env.MQTT_TOPIC_PREFIX || 'acremote').replace(
+          /^\/+|\/+$/g,
+          ''
+        ) || 'acremote',
+      deviceId:
+        (process.env.MQTT_DEVICE_ID || 'esp8266-lg-ac').trim() ||
+        'esp8266-lg-ac',
     },
   }
 }

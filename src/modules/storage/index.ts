@@ -3,16 +3,12 @@ import type { AppConfig } from '../../config/index.js'
 import { VercelBlobAdapter } from './blobAdapter.js'
 import { MemoryStorageAdapter } from './memoryAdapter.js'
 import { UpstashRedisAdapter } from './redisAdapter.js'
-import {
-  NoopEventBus,
-  RedisPubSubBus,
-  TcpRedisAdapter,
-} from './tcpRedisAdapter.js'
+import { TcpRedisAdapter } from './tcpRedisAdapter.js'
 import { TieredStorageAdapter } from './tieredAdapter.js'
-import type { KVStorageAdapter, StateEventBus } from './types.js'
+import type { KVStorageAdapter } from './types.js'
 
 /**
- * Auto-detects the best storage & realtime event bus architecture:
+ * Auto-detects the best storage architecture:
  * 1. REDIS_URL + BLOB_READ_WRITE_TOKEN -> Tiered (L1 TCP Redis + L2 Vercel Blob)
  * 2. UPSTASH_REDIS_REST_URL + BLOB_READ_WRITE_TOKEN -> Tiered (L1 Upstash + L2 Vercel Blob)
  * 3. REDIS_URL alone -> TCP Redis
@@ -67,13 +63,6 @@ export function createStorageAdapter(config: AppConfig): KVStorageAdapter {
   return new MemoryStorageAdapter({ persistFilePath: localStorePath })
 }
 
-export function createStateEventBus(config: AppConfig): StateEventBus {
-  if (config.storage.redisUrl) {
-    return new RedisPubSubBus(config.storage.redisUrl)
-  }
-  return new NoopEventBus()
-}
-
 export function extractBlobAdapter(
   storage: KVStorageAdapter
 ): VercelBlobAdapter | null {
@@ -89,18 +78,9 @@ export function extractBlobAdapter(
   return null
 }
 
-export type {
-  KVStorageAdapter,
-  StateEventBus,
-  StatePubSubEvent,
-  StorageBackendName,
-} from './types.js'
+export type { KVStorageAdapter, StorageBackendName } from './types.js'
 export { MemoryStorageAdapter } from './memoryAdapter.js'
 export { UpstashRedisAdapter } from './redisAdapter.js'
 export { VercelBlobAdapter } from './blobAdapter.js'
-export {
-  NoopEventBus,
-  RedisPubSubBus,
-  TcpRedisAdapter,
-} from './tcpRedisAdapter.js'
+export { TcpRedisAdapter } from './tcpRedisAdapter.js'
 export { TieredStorageAdapter } from './tieredAdapter.js'

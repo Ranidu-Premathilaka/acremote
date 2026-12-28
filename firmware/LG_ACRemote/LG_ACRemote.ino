@@ -1,14 +1,15 @@
 /**
- * LG AC Remote Firmware v2.0 (ESP8266 / NodeMCU)
+ * LG AC Remote Firmware v3.0 (ESP8266 / NodeMCU / ESP-12S)
  *
- * - Real-time bidirectional WebSocket client (`wss://`) to Vercel Fluid Compute
- * - Untouched LG AC wire/IR injection engine (`ac_injector.h`)
+ * - Persistent MQTTS (port 8883) client to EMQX Cloud Serverless
+ *   (decoupled from Vercel serverless functions — zero 5-minute rotations!)
+ * - Untouched LG AC wire/IR injection engine (`ac_injector.h`, keep CPU @ 80 MHz)
  * - EEPROM state persistence (`state_store.h`) so power cycles never reset temperature
- * - Minimal state-diff execution (no duplicate beeps, no 5-min reconnect beeps)
- * - ArduinoOTA wireless firmware updates preserved (Blynk removed to save BearSSL RAM)
+ * - Strict monotonic version gate (retained/QoS1 redeliveries never re-toggle light/high_cool)
+ * - Local LAN Web UI (offline-safe via non-blocking CloudProbe) + ArduinoOTA
  *
  * Required Arduino Libraries:
- *   1. WebSockets by Markus Sattler (links2004) >= 2.4.0
+ *   1. PubSubClient by Nick O'Leary >= 2.8.0
  *   2. ArduinoJson by Benoit Blanchon >= 7.0.0
  */
 
@@ -17,13 +18,32 @@
 #include <ESP8266WebServer.h>
 #include <WiFiUdp.h>
 #include <ArduinoOTA.h>
-#include <WebSocketsClient.h>
+#include <PubSubClient.h>
 #include <ArduinoJson.h>
 
 #if __has_include("config.h")
   #include "config.h"
 #else
-  #error "Missing config.h! Copy firmware/LG_ACRemote/config.example.h to firmware/LG_ACRemote/config.h and set your WiFi & Vercel credentials."
+  #error "Missing config.h! Copy firmware/LG_ACRemote/config.example.h to firmware/LG_ACRemote/config.h and set your WiFi & EMQX credentials."
+#endif
+
+#ifndef MQTT_USE_SSL
+  #define MQTT_USE_SSL 1
+#endif
+
+#ifndef MQTT_TOPIC_PREFIX
+  #define MQTT_TOPIC_PREFIX "acremote"
+#endif
+
+#if !defined(MQTT_HOST) || !defined(MQTT_PORT) || !defined(MQTT_USERNAME) || !defined(MQTT_PASSWORD)
+  #error "Missing MQTT_HOST, MQTT_PORT, MQTT_USERNAME, or MQTT_PASSWORD in config.h! See firmware/LG_ACRemote/config.example.h."
+#endif
+
+#if MQTT_USE_SSL
+  #include <WiFiClientSecureBearSSL.h>
+  #ifdef MQTT_ROOT_CA_PEM
+    #include <time.h>
+  #endif
 #endif
 
 #include "ac_injector.h"
@@ -32,32 +52,52 @@
 #include "local_ui_icons.h"
 #include "cloud_probe.h"
 
-#define FIRMWARE_VERSION "2.2.0"
+#define FIRMWARE_VERSION "3.0.0"
 #define INTER_SIGNAL_GAP_MS 160
+#define MQTT_PACKET_BUFFER_SIZE 1024
+#define MQTT_KEEPALIVE_SECONDS 30
+#define MQTT_SOCKET_TIMEOUT_SECONDS 4
 
 static const unsigned long CLOUD_FAST_RECONNECT_MS = 2000UL;
 static const unsigned long CLOUD_INITIAL_BACKOFF_MS = 3000UL;
 static const unsigned long CLOUD_MAX_BACKOFF_MS = 30000UL;
-static const unsigned long CLOUD_WS_HANDSHAKE_TIMEOUT_MS = 8000UL;
+static const unsigned long REPORT_RETRY_INTERVAL_MS = 10000UL;
 static const unsigned long LOCAL_UI_DEFER_MS = 10000UL;
 static const uint32_t CLOUD_DNS_TIMEOUT_MS = 2500UL;
 static const uint32_t CLOUD_TCP_TIMEOUT_MS = 2000UL;
+#if MQTT_USE_SSL && defined(MQTT_ROOT_CA_PEM)
+static const time_t MIN_VALID_EPOCH = 1700000000; // Nov 2023
+#endif
 
 enum CloudConnState : uint8_t {
     CLOUD_IDLE = 0,
     CLOUD_PROBING,
-    CLOUD_WS_HANDSHAKE,
-    CLOUD_WS_CONNECTED
+    CLOUD_MQTT_CONNECT,
+    CLOUD_MQTT_CONNECTED
 };
 
-static WebSocketsClient webSocket;
+#if MQTT_USE_SSL
+  static BearSSL::WiFiClientSecure mqttNetClient;
+  #ifdef MQTT_ROOT_CA_PEM
+    static BearSSL::X509List mqttRootCaCert(MQTT_ROOT_CA_PEM);
+    static bool ntpConfigured = false;
+  #endif
+#else
+  static WiFiClient mqttNetClient;
+#endif
+
+static PubSubClient mqttClient(mqttNetClient);
 static ESP8266WebServer localServer(80);
 static CloudProbe cloudProbe;
-static char wsExtraHeaders[192];
+
+static char topicDesired[128];
+static char topicHello[128];
+static char topicAck[128];
+static char topicReport[128];
 
 static PersistedACState localState;
 static bool hasPersistedState = false;
-static bool wsConnected = false;
+static bool mqttConnected = false;
 static bool networkServicesStarted = false;
 static unsigned long lastWifiCheckMs = 0;
 
@@ -65,11 +105,13 @@ static CloudConnState cloudState = CLOUD_IDLE;
 static unsigned long cloudWaitStartMs = 0;
 static unsigned long cloudWaitDurationMs = 0;
 static unsigned long cloudBackoffMs = CLOUD_INITIAL_BACKOFF_MS;
-static unsigned long cloudHandshakeStartMs = 0;
-static bool cloudWsAttempted = false;
 static unsigned long lastLocalUiActiveMs = 0;
 static bool hasLocalUiActivity = false;
+
 static bool pendingCloudReport = false;
+static uint32_t pendingReportId = 0;
+static unsigned long lastReportSentMs = 0;
+static uint32_t lastAckedSentInSession = 0;
 
 static void markLocalUiActivity() {
     hasLocalUiActivity = true;
@@ -78,6 +120,14 @@ static void markLocalUiActivity() {
 
 static bool isLocalUiActive() {
     return hasLocalUiActivity && (millis() - lastLocalUiActiveMs) < LOCAL_UI_DEFER_MS;
+}
+
+static uint32_t nextReportId() {
+    pendingReportId++;
+    if (pendingReportId == 0) {
+        pendingReportId = 1;
+    }
+    return pendingReportId;
 }
 
 static void scheduleCloudRetry(bool fastReconnect) {
@@ -256,46 +306,87 @@ static void applyHardwareTransition(
 }
 
 // ----------------------------------------------------------------------------
-// WebSocket Protocol Handling
+// MQTT Protocol Handling
 // ----------------------------------------------------------------------------
+
+static bool publishJson(const char* topic, const JsonDocument& doc) {
+    if (!mqttClient.connected()) return false;
+    char out[MQTT_PACKET_BUFFER_SIZE];
+    size_t len = serializeJson(doc, out, sizeof(out));
+    if (len == 0 || len >= sizeof(out)) {
+        Serial.println(F("[MQTT] Outgoing JSON exceeded buffer size"));
+        return false;
+    }
+    return mqttClient.publish(topic, out, false);
+}
 
 static void sendAck(uint32_t version) {
     JsonDocument doc;
-    doc["type"] = "ack";
     doc["version"] = version;
-    String out;
-    serializeJson(doc, out);
-    webSocket.sendTXT(out);
+    doc["rssi"] = WiFi.RSSI();
+    if (publishJson(topicAck, doc)) {
+        lastAckedSentInSession = version;
+    }
 }
 
 static void sendHello() {
     JsonDocument doc;
-    doc["type"] = "hello";
     doc["deviceId"] = DEVICE_ID;
     doc["firmwareVersion"] = FIRMWARE_VERSION;
     doc["appliedVersion"] = localState.appliedVersion;
     doc["rssi"] = WiFi.RSSI();
-    String out;
-    serializeJson(doc, out);
-    webSocket.sendTXT(out);
+    publishJson(topicHello, doc);
 }
 
 static void sendReportState() {
-    if (!wsConnected) return;
+    if (!mqttConnected || !mqttClient.connected()) return;
+    if (pendingReportId == 0) {
+        nextReportId();
+    }
     JsonDocument doc;
-    doc["type"] = "report_state";
+    doc["reportId"] = pendingReportId;
+    doc["rssi"] = WiFi.RSSI();
     JsonObject stateObj = doc["state"].to<JsonObject>();
     populateStateJson(stateObj, localState);
-    String out;
-    serializeJson(doc, out);
-    webSocket.sendTXT(out);
-    Serial.println(F("[WS] Reported local AC state to cloud"));
+    if (publishJson(topicReport, doc)) {
+        lastReportSentMs = millis();
+        Serial.printf("[MQTT] Reported local AC state (reportId=%u)\n", pendingReportId);
+    }
 }
 
-static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
+static void onMqttMessage(char* topic, uint8_t* payload, unsigned int length) {
+    if (strcmp(topic, topicDesired) != 0) {
+        return;
+    }
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, payload, length);
+    if (err) {
+        Serial.printf("[MQTT] JSON parse error: %s\n", err.c_str());
+        return;
+    }
+
     uint32_t incomingVersion = doc["version"] | 0;
+    uint32_t acceptedReportId = doc["acceptedReportId"] | 0;
     JsonObject stateObj = doc["state"];
     if (incomingVersion == 0 || stateObj.isNull()) {
+        return;
+    }
+
+    // 1. If the user changed the AC locally while internet was offline (or awaiting confirmation),
+    //    only accept the echo matching our latest pendingReportId — never let stale retained state
+    //    overwrite localState or beep the AC twice.
+    if (hasPersistedState && localState.localDirty) {
+        if (acceptedReportId != 0 && acceptedReportId == pendingReportId) {
+            localState.appliedVersion = incomingVersion;
+            localState.localDirty = 0;
+            lastAckedSentInSession = incomingVersion;
+            savePersistedState(localState);
+            Serial.printf("[MQTT] Cloud accepted local report #%u as v%u\n", acceptedReportId, incomingVersion);
+        } else {
+            Serial.println(F("[MQTT] Local changes pending cloud sync — ignoring stale desired state"));
+            pendingCloudReport = true;
+        }
         return;
     }
 
@@ -318,7 +409,32 @@ static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
         target.light = (toggles["light"] | true) ? 1 : 0;
     }
 
-    // Check if an explicit momentary toggle action was sent in `actions`
+    // 2. On first boot with blank EEPROM, adopt the broker's retained desired state silently
+    //    so initial boot never triggers unexpected AC beeps.
+    if (!hasPersistedState) {
+        Serial.printf("[MQTT] Adopting retained baseline state v%u silently\n", incomingVersion);
+        localState = target;
+        localState.localDirty = 0;
+        hasPersistedState = true;
+        syncInjectorGlobalsFromState(localState);
+        savePersistedState(localState);
+        sendAck(incomingVersion);
+        return;
+    }
+
+    // 3. Strict monotonic version gate — MUST run before inspecting `actions` so retained
+    //    redeliveries or QoS 1 duplicates NEVER re-toggle momentary light / high_cool pulses!
+    if (incomingVersion <= localState.appliedVersion) {
+        if (
+            incomingVersion == localState.appliedVersion &&
+            lastAckedSentInSession != localState.appliedVersion
+        ) {
+            sendAck(localState.appliedVersion);
+        }
+        return;
+    }
+
+    // 4. Inspect explicit momentary toggle actions only for strictly newer versions
     bool forceLight = false;
     bool forceHighCool = false;
     JsonArray actions = doc["actions"];
@@ -337,54 +453,7 @@ static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
         }
     }
 
-    bool isWelcome = (strcmp(msgType, "welcome") == 0);
-    bool isCommand = (strcmp(msgType, "command") == 0);
-    bool pendingSync = doc["pendingSync"] | false;
-
-    // If the user changed the AC locally while internet was offline, do not let
-    // stale cloud `welcome` state overwrite our local state; push `report_state` instead.
-    if (isWelcome && hasPersistedState && localState.localDirty) {
-        Serial.println(F("[WS] Local changes pending cloud sync — ignoring stale welcome"));
-        sendReportState();
-        return;
-    }
-
-    // On first boot with blank EEPROM and no un-ACKed command pending on server,
-    // adopt the server's baseline state silently without beeping the AC.
-    if (isWelcome && !hasPersistedState && !pendingSync) {
-        Serial.printf("[WS] Adopting baseline state v%u silently\n", incomingVersion);
-        localState = target;
-        hasPersistedState = true;
-        syncInjectorGlobalsFromState(localState);
-        savePersistedState(localState);
-        sendAck(incomingVersion);
-        return;
-    }
-
-    // Skip hardware injection only if we already applied this exact version
-    // (Allow re-sync if server DB was reset to a lower version while pendingSync or live command)
-    if (
-        hasPersistedState &&
-        incomingVersion == localState.appliedVersion &&
-        !forceLight &&
-        !forceHighCool
-    ) {
-        sendAck(localState.appliedVersion);
-        return;
-    }
-    if (
-        hasPersistedState &&
-        incomingVersion < localState.appliedVersion &&
-        !pendingSync &&
-        !isCommand &&
-        !forceLight &&
-        !forceHighCool
-    ) {
-        sendAck(localState.appliedVersion);
-        return;
-    }
-
-    Serial.printf("[WS] Applying state v%u (prev v%u)\n", incomingVersion, localState.appliedVersion);
+    Serial.printf("[MQTT] Applying state v%u (prev v%u)\n", incomingVersion, localState.appliedVersion);
     applyHardwareTransition(localState, target, forceLight, forceHighCool);
 
     localState = target;
@@ -392,66 +461,6 @@ static void handleIncomingServerState(JsonDocument& doc, const char* msgType) {
     hasPersistedState = true;
     savePersistedState(localState);
     sendAck(incomingVersion);
-}
-
-static void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
-    switch (type) {
-        case WStype_DISCONNECTED: {
-            bool wasConnected = wsConnected;
-            wsConnected = false;
-            if (wasConnected || cloudState == CLOUD_WS_CONNECTED) {
-                Serial.println(F("[WS] Disconnected — will reconnect"));
-                scheduleCloudRetry(true);
-            } else if (cloudState == CLOUD_WS_HANDSHAKE) {
-                scheduleCloudRetry(false);
-            }
-            break;
-        }
-
-        case WStype_CONNECTED:
-            wsConnected = true;
-            cloudState = CLOUD_WS_CONNECTED;
-            cloudBackoffMs = CLOUD_INITIAL_BACKOFF_MS;
-            pendingCloudReport = false;
-            Serial.printf("[WS] Connected to %s%s\n", WS_HOST, WS_PATH);
-            sendHello();
-            if (hasPersistedState && localState.localDirty) {
-                sendReportState();
-            }
-            break;
-
-        case WStype_TEXT: {
-            JsonDocument doc;
-            DeserializationError err = deserializeJson(doc, payload, length);
-            if (err) {
-                Serial.printf("[WS] JSON parse error: %s\n", err.c_str());
-                return;
-            }
-            const char* msgType = doc["type"] | "";
-            if (
-                strcmp(msgType, "welcome") == 0 ||
-                strcmp(msgType, "command") == 0 ||
-                strcmp(msgType, "sync") == 0
-            ) {
-                handleIncomingServerState(doc, msgType);
-            } else if (strcmp(msgType, "state_accepted") == 0) {
-                uint32_t acceptedVersion = doc["version"] | 0;
-                if (acceptedVersion > 0) {
-                    localState.appliedVersion = acceptedVersion;
-                }
-                localState.localDirty = 0;
-                hasPersistedState = true;
-                savePersistedState(localState);
-                Serial.printf("[WS] Cloud accepted local state as v%u\n", localState.appliedVersion);
-            } else if (strcmp(msgType, "reconnect") == 0) {
-                Serial.println(F("[WS] Server requested graceful rotation"));
-            }
-            break;
-        }
-
-        default:
-            break;
-    }
 }
 
 // ----------------------------------------------------------------------------
@@ -463,7 +472,8 @@ static void sendLocalStateResponse(int statusCode = 200) {
     doc["ok"] = true;
     doc["appliedVersion"] = localState.appliedVersion;
     doc["localDirty"] = (localState.localDirty != 0);
-    doc["wsConnected"] = wsConnected;
+    doc["cloudConnected"] = mqttConnected;
+    doc["wsConnected"] = mqttConnected; // Back-compat for cached local UI Service Worker
     doc["rssi"] = WiFi.RSSI();
     doc["ip"] = WiFi.localIP().toString();
     doc["firmwareVersion"] = FIRMWARE_VERSION;
@@ -526,12 +536,14 @@ static void handleLocalStatePost() {
     Serial.println(F("[LocalUI] Applying LAN command directly to AC"));
     applyHardwareTransition(localState, target, forceLight, forceHighCool);
 
+    nextReportId();
     localState = target;
     localState.localDirty = 1;
     hasPersistedState = true;
     savePersistedState(localState);
 
-    if (wsConnected) {
+    lastReportSentMs = 0;
+    if (mqttConnected) {
         pendingCloudReport = true;
     }
 
@@ -604,48 +616,75 @@ static void setupOTA() {
     ArduinoOTA.begin();
 }
 
-static void setupWebSocket() {
-    snprintf(
-        wsExtraHeaders,
-        sizeof(wsExtraHeaders),
-        "X-Device-Secret: %s\r\nX-Device-Id: %s",
-        DEVICE_SECRET_KEY,
-        DEVICE_ID
-    );
+static void setupMqtt() {
+    snprintf(topicDesired, sizeof(topicDesired), "%s/%s/down/desired", MQTT_TOPIC_PREFIX, DEVICE_ID);
+    snprintf(topicHello, sizeof(topicHello), "%s/%s/up/hello", MQTT_TOPIC_PREFIX, DEVICE_ID);
+    snprintf(topicAck, sizeof(topicAck), "%s/%s/up/ack", MQTT_TOPIC_PREFIX, DEVICE_ID);
+    snprintf(topicReport, sizeof(topicReport), "%s/%s/up/report_state", MQTT_TOPIC_PREFIX, DEVICE_ID);
 
-    webSocket.setExtraHeaders(wsExtraHeaders);
-    webSocket.onEvent(onWebSocketEvent);
-    // Managed by CloudProbe + handleCloudConnection() so offline reconnects never stall loop()
-    webSocket.setReconnectInterval(60000UL);
-    webSocket.enableHeartbeat(20000, 5000, 2);
-
-#if WS_USE_SSL
-    webSocket.beginSSL(WS_HOST, WS_PORT, WS_PATH);
-#else
-    webSocket.begin(WS_HOST, WS_PORT, WS_PATH);
+#if MQTT_USE_SSL
+    // Shrink BearSSL buffers so MQTTS coexists cleanly with Local UI & OTA at 80 MHz
+    mqttNetClient.setBufferSizes(4096, 1024);
+  #ifdef MQTT_ROOT_CA_PEM
+    if (!ntpConfigured) {
+        configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+        ntpConfigured = true;
+    }
+    mqttNetClient.setTrustAnchors(&mqttRootCaCert);
+  #else
+    mqttNetClient.setInsecure();
+  #endif
 #endif
+
+    mqttClient.setServer(MQTT_HOST, MQTT_PORT);
+    mqttClient.setCallback(onMqttMessage);
+    mqttClient.setBufferSize(MQTT_PACKET_BUFFER_SIZE);
+    mqttClient.setKeepAlive(MQTT_KEEPALIVE_SECONDS);
+    mqttClient.setSocketTimeout(MQTT_SOCKET_TIMEOUT_SECONDS);
 
     cloudState = CLOUD_IDLE;
     cloudWaitStartMs = millis();
     cloudWaitDurationMs = 0;
     cloudBackoffMs = CLOUD_INITIAL_BACKOFF_MS;
+    lastAckedSentInSession = 0;
 }
 
 static void handleCloudConnection() {
     switch (cloudState) {
-        case CLOUD_WS_CONNECTED:
-            if (pendingCloudReport && wsConnected) {
+        case CLOUD_MQTT_CONNECTED:
+            if (!mqttClient.connected()) {
+                mqttConnected = false;
+                lastAckedSentInSession = 0;
+                Serial.printf("[MQTT] Disconnected (state=%d) — will reconnect\n", mqttClient.state());
+                scheduleCloudRetry(true);
+                return;
+            }
+            if (pendingCloudReport) {
                 pendingCloudReport = false;
                 sendReportState();
+            } else if (
+                hasPersistedState &&
+                localState.localDirty &&
+                (lastReportSentMs == 0 || (millis() - lastReportSentMs) >= REPORT_RETRY_INTERVAL_MS)
+            ) {
+                sendReportState();
             }
-            webSocket.loop();
+            mqttClient.loop();
             break;
 
         case CLOUD_IDLE:
             if ((millis() - cloudWaitStartMs) < cloudWaitDurationMs) {
                 return;
             }
-            if (!cloudProbe.start(WS_HOST, WS_PORT, CLOUD_DNS_TIMEOUT_MS, CLOUD_TCP_TIMEOUT_MS)) {
+#if MQTT_USE_SSL && defined(MQTT_ROOT_CA_PEM)
+            // Non-blocking wait for valid NTP clock before strict X.509 verification
+            if (time(nullptr) < MIN_VALID_EPOCH) {
+                cloudWaitStartMs = millis();
+                cloudWaitDurationMs = 1000UL;
+                return;
+            }
+#endif
+            if (!cloudProbe.start(MQTT_HOST, MQTT_PORT, CLOUD_DNS_TIMEOUT_MS, CLOUD_TCP_TIMEOUT_MS)) {
                 Serial.printf("[Cloud] Probe start failed — retrying in %lus\n", cloudBackoffMs / 1000UL);
                 scheduleCloudRetry(false);
                 return;
@@ -659,7 +698,7 @@ static void handleCloudConnection() {
                 return;
             }
             if (st == CloudProbe::PROBE_FAILED) {
-                Serial.printf("[Cloud] Unreachable — backing off %lus\n", cloudBackoffMs / 1000UL);
+                Serial.printf("[Cloud] MQTT broker unreachable — backing off %lus\n", cloudBackoffMs / 1000UL);
                 scheduleCloudRetry(false);
                 return;
             }
@@ -670,36 +709,41 @@ static void handleCloudConnection() {
                     cloudWaitDurationMs = 1000UL;
                     return;
                 }
-                cloudState = CLOUD_WS_HANDSHAKE;
-                cloudHandshakeStartMs = millis();
-                cloudWsAttempted = false;
+                cloudState = CLOUD_MQTT_CONNECT;
             }
             break;
         }
 
-        case CLOUD_WS_HANDSHAKE:
-            if (!cloudWsAttempted) {
-                cloudWsAttempted = true;
-                webSocket.setReconnectInterval(0);
-                webSocket.loop();
-                webSocket.setReconnectInterval(60000UL);
-                if (cloudState != CLOUD_WS_HANDSHAKE) {
-                    return;
+        case CLOUD_MQTT_CONNECT: {
+            if (isLocalUiActive()) {
+                cloudState = CLOUD_IDLE;
+                cloudWaitStartMs = millis();
+                cloudWaitDurationMs = 1000UL;
+                return;
+            }
+            Serial.printf("[MQTT] Connecting to %s:%d...\n", MQTT_HOST, MQTT_PORT);
+            if (mqttClient.connect(DEVICE_ID, MQTT_USERNAME, MQTT_PASSWORD)) {
+                mqttConnected = true;
+                cloudState = CLOUD_MQTT_CONNECTED;
+                cloudBackoffMs = CLOUD_INITIAL_BACKOFF_MS;
+                pendingCloudReport = false;
+                lastAckedSentInSession = 0;
+                Serial.printf("[MQTT] Connected as %s\n", DEVICE_ID);
+                mqttClient.subscribe(topicDesired, 1);
+                sendHello();
+                if (hasPersistedState && localState.localDirty) {
+                    sendReportState();
                 }
             } else {
-                webSocket.loop();
-                if (cloudState != CLOUD_WS_HANDSHAKE) {
-                    return;
-                }
-                if ((millis() - cloudHandshakeStartMs) >= CLOUD_WS_HANDSHAKE_TIMEOUT_MS) {
-                    Serial.println(F("[WS] Handshake timed out — backing off"));
-                    webSocket.disconnect();
-                    if (cloudState == CLOUD_WS_HANDSHAKE) {
-                        scheduleCloudRetry(false);
-                    }
-                }
+                mqttConnected = false;
+                Serial.printf("[MQTT] Connect failed (state=%d) — backing off %lus\n",
+                    mqttClient.state(),
+                    cloudBackoffMs / 1000UL
+                );
+                scheduleCloudRetry(false);
             }
             break;
+        }
     }
 }
 
@@ -707,7 +751,7 @@ void setup() {
     Serial.begin(115200);
     Serial.println(F("\n[Boot] LG AC Remote v" FIRMWARE_VERSION));
 
-    // 1. Initialize AC injection pin & microsecond timing table
+    // 1. Initialize AC injection pin & microsecond timing table (requires 80 MHz CPU)
     initACInjector();
 
     // 2. Restore persisted AC state from EEPROM so reboots never reset temperature
@@ -729,7 +773,7 @@ void setup() {
         localState.fanIndex = HIGH_SPEED;
         localState.light = 1;
         syncInjectorGlobalsFromState(localState);
-        Serial.println(F("[EEPROM] No saved state yet; awaiting server sync"));
+        Serial.println(F("[EEPROM] No saved state yet; awaiting retained MQTT state"));
     }
 
     // 3. Connect to WiFi
@@ -751,10 +795,10 @@ void setup() {
         Serial.println(WiFi.localIP());
         setupOTA();
         setupLocalWebServer();
-        setupWebSocket();
+        setupMqtt();
         networkServicesStarted = true;
     } else {
-        Serial.println(F("[WiFi] Router still booting; will start OTA, Local UI & WebSocket once WiFi connects"));
+        Serial.println(F("[WiFi] Router still booting; will start OTA, Local UI & MQTT once WiFi connects"));
     }
 }
 
@@ -765,7 +809,7 @@ void loop() {
             Serial.println(WiFi.localIP());
             setupOTA();
             setupLocalWebServer();
-            setupWebSocket();
+            setupMqtt();
             networkServicesStarted = true;
         }
         ArduinoOTA.handle();
@@ -775,14 +819,15 @@ void loop() {
     }
 
     cloudProbe.reset();
-    if (wsConnected || cloudState != CLOUD_IDLE) {
-        wsConnected = false;
+    if (mqttConnected || cloudState != CLOUD_IDLE) {
+        mqttConnected = false;
         cloudState = CLOUD_IDLE;
-        webSocket.disconnect();
+        mqttClient.disconnect();
         cloudWaitStartMs = millis();
         cloudWaitDurationMs = 0;
         cloudBackoffMs = CLOUD_INITIAL_BACKOFF_MS;
         pendingCloudReport = false;
+        lastAckedSentInSession = 0;
     }
 
     // Non-blocking WiFi recovery every 15 seconds (e.g. after power outage while router boots)

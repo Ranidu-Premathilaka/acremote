@@ -82,7 +82,7 @@ A bare ESP-12S has no USB port, so you flash it **once** on your desk using a **
 
 ### Step-by-Step CLI Upload Procedure (`arduino-cli` + `make`)
 
-1. Copy `firmware/LG_ACRemote/config.example.h` → `firmware/LG_ACRemote/config.h` and fill in your WiFi, Vercel `WS_HOST`, and `DEVICE_SECRET_KEY`.
+1. Copy `firmware/LG_ACRemote/config.example.h` → `firmware/LG_ACRemote/config.h` and fill in your WiFi and EMQX `MQTT_*` credentials.
 2. Verify your USB-to-TTL serial port appears:
    ```bash
    make -C firmware ports
@@ -102,7 +102,7 @@ A bare ESP-12S has no USB port, so you flash it **once** on your desk using a **
      ```bash
      make -C firmware monitor
      ```
-   - Confirm you see `[WiFi] Connected` and `[WS] Connected to <your-app>.vercel.app/ws`.
+   - Confirm you see `[WiFi] Connected` and `[MQTT] Connected as <DEVICE_ID>`.
 6. **Wireless Updates Inside the AC (ArduinoOTA)**:
    - Install the flashed ESP-12S + 3.3V regulator inside your AC.
    - All future firmware updates run wirelessly from your terminal without opening the AC:

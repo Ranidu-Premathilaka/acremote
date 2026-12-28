@@ -69,76 +69,58 @@ export type ACAction =
   | { type: 'toggle'; name: 'swing' | 'high_cool' | 'light'; value: boolean }
 
 /**
- * Server -> ESP8266 (and Admin UI) WebSocket payloads
+ * Cloud -> ESP8266 retained desired-state payload published on
+ * `{topicPrefix}/{deviceId}/down/desired` (QoS 1, retain: true).
  */
-export type WSServerMessage =
-  | {
-      type: 'welcome'
-      serverTime: string
-      version: number
-      lastAckedVersion: number
-      pendingSync: boolean
-      state: ACState
-    }
-  | {
-      type: 'command'
-      serverTime: string
-      version: number
-      state: ACState
-      actions: ACAction[]
-    }
-  | {
-      type: 'sync'
-      serverTime: string
-      version: number
-      state: ACState
-    }
-  | {
-      type: 'state_accepted'
-      serverTime: string
-      version: number
-    }
-  | {
-      type: 'pong'
-      serverTime: string
-    }
-  | {
-      type: 'reconnect'
-      reason: 'deadline_approaching' | 'server_shutdown'
-    }
-  | {
-      type: 'status'
-      deviceConnected: boolean
-      connectedDevices: number
-      record: ACStateRecord
-    }
-  | {
-      type: 'error'
-      message: string
-    }
+export interface MqttDesiredPayload {
+  version: number
+  state: ACState
+  actions: ACAction[]
+  updatedBy: StateUpdateSource
+  acceptedReportId?: number
+  serverTime: string
+}
 
 /**
- * ESP8266 -> Server WebSocket payloads
+ * ESP8266 -> Cloud payload published on `{topicPrefix}/{deviceId}/up/hello`.
  */
-export type WSClientMessage =
-  | {
-      type: 'hello'
-      deviceId?: string
-      firmwareVersion?: string
-      appliedVersion?: number
-      rssi?: number
-    }
-  | {
-      type: 'ack'
-      version: number
-    }
-  | {
-      type: 'ping'
-    }
-  | {
-      type: 'report_state'
-      state: Partial<ACState>
-    }
+export interface MqttHelloPayload {
+  deviceId?: string
+  firmwareVersion?: string
+  appliedVersion?: number
+  rssi?: number
+}
+
+/**
+ * ESP8266 -> Cloud payload published on `{topicPrefix}/{deviceId}/up/ack`.
+ */
+export interface MqttAckPayload {
+  version: number
+  rssi?: number
+}
+
+/**
+ * ESP8266 -> Cloud payload published on `{topicPrefix}/{deviceId}/up/report_state`.
+ */
+export interface MqttReportStatePayload {
+  reportId?: number
+  state: Partial<ACState>
+  rssi?: number
+}
+
+/**
+ * Persisted device presence record updated via EMQX Rule Engine webhooks.
+ */
+export interface DevicePresenceRecord {
+  deviceId: string
+  online: boolean
+  firmwareVersion: string
+  rssi: number | null
+  connectedAt: string | null
+  disconnectedAt: string | null
+  disconnectReason: string | null
+  lastSeenAt: string | null
+}
 
 export function clampTemperature(temp: number): number {
   if (!Number.isFinite(temp)) return DEFAULT_AC_STATE.temperature

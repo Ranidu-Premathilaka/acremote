@@ -103,11 +103,6 @@ export class AuthService {
     }
   }
 
-  verifyDeviceSecret(candidate: string | undefined | null): boolean {
-    if (!candidate || typeof candidate !== 'string') return false
-    return safeEqualStrings(candidate, this.config.deviceSecretKey)
-  }
-
   extractAdminFromRequest(req: Request): AdminPrincipal | null {
     const authHeader = req.headers.authorization
     if (authHeader?.startsWith('Bearer ')) {

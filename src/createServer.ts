@@ -8,15 +8,18 @@ import { createAuthRoutes } from './modules/auth/authRoutes.js'
 import { AuthService } from './modules/auth/authService.js'
 import { createDashboardRoutes } from './modules/dashboard/dashboardRoutes.js'
 import { createFulfillmentRoutes } from './modules/google-home/fulfillmentRoutes.js'
+import {
+  createMqttWebhookRoutes,
+  MqttPublisher,
+  type MqttPublishTransport,
+  PresenceService,
+} from './modules/mqtt/index.js'
 import { createOAuthRoutes } from './modules/oauth/oauthRoutes.js'
 import { OAuthService } from './modules/oauth/oauthService.js'
 import {
-  createStateEventBus,
   createStorageAdapter,
   type KVStorageAdapter,
-  type StateEventBus,
 } from './modules/storage/index.js'
-import { DeviceHub } from './modules/ws-hub/deviceHub.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -26,11 +29,11 @@ export interface ACRemoteServerBundle {
   server: http.Server
   config: AppConfig
   storage: KVStorageAdapter
-  eventBus: StateEventBus
   authService: AuthService
   oauthService: OAuthService
   stateService: ACStateService
-  deviceHub: DeviceHub
+  presenceService: PresenceService
+  mqttPublisher: MqttPublisher
   close: () => Promise<void>
 }
 
@@ -38,17 +41,17 @@ export function createACRemoteServer(options?: {
   app?: Express
   config?: AppConfig
   storage?: KVStorageAdapter
-  eventBus?: StateEventBus
+  mqttTransport?: MqttPublishTransport
 }): ACRemoteServerBundle {
   const app = options?.app ?? express()
   const config = options?.config ?? getConfig()
   const storage = options?.storage ?? createStorageAdapter(config)
-  const eventBus = options?.eventBus ?? createStateEventBus(config)
 
   const authService = new AuthService(config)
   const oauthService = new OAuthService(config, storage)
   const stateService = new ACStateService(storage)
-  const deviceHub = new DeviceHub(authService, stateService, eventBus)
+  const presenceService = new PresenceService(storage, config.mqtt.deviceId)
+  const mqttPublisher = new MqttPublisher(config, options?.mqttTransport)
 
   app.disable('x-powered-by')
   app.use(express.json({ limit: '64kb' }))
@@ -63,8 +66,17 @@ export function createACRemoteServer(options?: {
   app.use('/api/auth', createAuthRoutes(authService))
   app.use('/oauth', createOAuthRoutes(authService, oauthService))
   app.use(
+    '/api/mqtt/webhook',
+    createMqttWebhookRoutes({
+      config,
+      stateService,
+      presenceService,
+      mqttPublisher,
+    })
+  )
+  app.use(
     '/fulfillment',
-    createFulfillmentRoutes(oauthService, stateService, deviceHub)
+    createFulfillmentRoutes(oauthService, stateService, mqttPublisher)
   )
   app.use(
     '/',
@@ -73,16 +85,14 @@ export function createACRemoteServer(options?: {
       storage,
       authService,
       stateService,
-      deviceHub,
+      presenceService,
+      mqttPublisher,
     })
   )
 
   const server = http.createServer(app)
-  deviceHub.attachToServer(server)
 
   const close = async (): Promise<void> => {
-    await deviceHub.close()
-    await eventBus.close()
     await storage.close?.()
     if (server.listening) {
       await new Promise<void>((resolve, reject) => {
@@ -96,11 +106,11 @@ export function createACRemoteServer(options?: {
     server,
     config,
     storage,
-    eventBus,
     authService,
     oauthService,
     stateService,
-    deviceHub,
+    presenceService,
+    mqttPublisher,
     close,
   }
 }

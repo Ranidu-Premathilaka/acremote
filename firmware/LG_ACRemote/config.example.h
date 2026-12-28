@@ -10,17 +10,29 @@
 #define WIFI_SSID "YOUR_WIFI_SSID"
 #define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
 
-// Vercel WebSocket Server Configuration
-// For production on Vercel: WS_USE_SSL 1, WS_PORT 443, WS_HOST "your-project.vercel.app"
-// For local LAN testing:    WS_USE_SSL 0, WS_PORT 3000, WS_HOST "192.168.1.100"
-#define WS_HOST "acremote.vercel.app"
-#define WS_PORT 443
-#define WS_PATH "/ws"
-#define WS_USE_SSL 1
+// EMQX Cloud Serverless MQTT Configuration
+// For EMQX Cloud Serverless: MQTT_USE_SSL 1, MQTT_PORT 8883
+// For local Mosquitto test:  MQTT_USE_SSL 0, MQTT_PORT 1883, MQTT_HOST "192.168.1.100"
+#define MQTT_HOST "your-deployment.emqxsl.com"
+#define MQTT_PORT 8883
+#define MQTT_USE_SSL 1
+#define MQTT_USERNAME "esp8266-ac"
+#define MQTT_PASSWORD "your-emqx-client-password"
 
-// Must match DEVICE_SECRET_KEY (or TASK_SECRET_KEY) in your Vercel Environment Variables
-#define DEVICE_SECRET_KEY "your-device-secret-key-change-this"
+// Topic namespace — must match MQTT_TOPIC_PREFIX & MQTT_DEVICE_ID on Vercel
+#define MQTT_TOPIC_PREFIX "acremote"
 #define DEVICE_ID "esp8266-lg-ac"
+
+// Optional: Pin a Root CA certificate (PEM) to enable strict TLS CA verification
+// + non-blocking NTP clock sync. When omitted, BearSSL uses encrypted TLS with
+// setInsecure() (zero NTP boot delay, no CA-rotation outage risk).
+/*
+#define MQTT_ROOT_CA_PEM R"EOF(
+-----BEGIN CERTIFICATE-----
+... paste EMQX Cloud CA certificate here ...
+-----END CERTIFICATE-----
+)EOF"
+*/
 
 // Hardware AC Signal Injection GPIO
 // Default is GPIO 14 (Pin 5 on bare ESP-12S, which is `D5` on NodeMCU).

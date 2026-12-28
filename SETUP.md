@@ -1,155 +1,184 @@
 # Quick Setup & Deployment Guide
 
-This guide walks through setting up **Vercel**, **Google Home**, and the **ESP8266 Firmware**, plus optional checks to verify everything end-to-end.
+This guide walks through setting up **EMQX Cloud Serverless**, **Vercel**, **Google Home**, and the **ESP8266 Firmware** for the full-serverless MQTT architecture.
 
 ---
 
-## 1. Vercel Side (Environment Variables, Storage & Deploy)
+## 1. EMQX Cloud Serverless Setup (Free Tier Broker)
 
-### A. Persistent Storage & Pub/Sub
-The server auto-detects storage and pairs Redis + Blob automatically when both are present:
-1. **Recommended (`redis+blob` Tiered Setup — Unlimited Commands + Durable Persistence):**
-   - Connect **Redis** from the Vercel Marketplace (sets `REDIS_URL`) **and** keep your existing **Vercel Blob** store (`BLOB_READ_WRITE_TOKEN`).
-   - **Region tip**: Pick the **same region** for Redis and **Vercel Project Settings → Functions → Function Region** (e.g. **Mumbai / `bom1`** for both).
-   - Redis serves ~2 ms reads and zero-polling `SUBSCRIBE`/`PUBLISH` WebSocket events, while Vercel Blob persists AC state and Google Home OAuth tokens in the background via `waitUntil()` so a RAM-only Redis restart never loses data.
-2. **Standalone Alternatives:**
-   - Upstash Redis (`UPSTASH_REDIS_REST_URL` / `KV_REST_API_URL`) or Vercel Blob (`BLOB_READ_WRITE_TOKEN`) also work standalone.
+Create a **Serverless** deployment at [EMQX Cloud](https://www.emqx.com/en/cloud) (free tier: 1M session minutes/month, 1 GB traffic, 1M rule actions/month — no credit card needed if spend limit is `$0`).
+
+### A. Create Device Credentials
+In **Access Control → Authentication**:
+- Add a user for the ESP8266 (e.g. username `esp8266-ac`, strong password).
+- Record these for `firmware/LG_ACRemote/config.h`:
+  - `MQTT_HOST` (deployment hostname, e.g. `xxxxxxx.emqxsl.com`)
+  - `MQTT_PORT` (`8883`)
+  - `MQTT_USERNAME` / `MQTT_PASSWORD`
+
+### B. Create a REST API Key (Cloud → Device)
+In **Access Control → API Keys** (or Overview → API Keys):
+- Create a new API key and save:
+  - `MQTT_API_URL` (e.g. `https://xxxxxxx.emqxsl.com:8443/api/v5`)
+  - `MQTT_API_APP_ID`
+  - `MQTT_API_APP_SECRET`
+
+### C. Create 1 HTTP Webhook Connector & 2 Rules (Device → Cloud)
+Generate a webhook secret locally (`openssl rand -hex 32`) and save it as `MQTT_WEBHOOK_SECRET`.
+
+In **Data Integration → Connectors → HTTP Server**:
+- **URL:** `https://<YOUR_VERCEL_DOMAIN>/api/mqtt/webhook`
+- **Headers:**
+  - `Content-Type: application/json`
+  - `X-Webhook-Secret: <YOUR_MQTT_WEBHOOK_SECRET>`
+
+Create **2 Rules** attached to that HTTP Connector (using Action method `POST`, leaving Body blank to send the SQL output JSON, or passing the exact fields below):
+
+1. **Rule 1 — Device Uplinks (`hello`, `ack`, `report_state`):**
+   ```sql
+   SELECT
+     clientid,
+     topic,
+     payload,
+     timestamp
+   FROM
+     "acremote/+/up/#"
+   ```
+   *(If you change `MQTT_TOPIC_PREFIX`, replace `acremote` in the SQL above.)*
+
+2. **Rule 2 — Device Online / Offline Presence:**
+   ```sql
+   SELECT
+     clientid,
+     event,
+     timestamp,
+     reason
+   FROM
+     "$events/client_connected",
+     "$events/client_disconnected"
+   ```
+
+---
+
+## 2. Vercel Side (Environment Variables, Storage & Deploy)
+
+### A. Persistent Storage
+Any KV backend works (Pub/Sub is no longer needed):
+- **Recommended:** `REDIS_URL` + `BLOB_READ_WRITE_TOKEN` (`redis+blob`), or **Upstash REST**, or **Vercel Blob** alone.
 
 ### B. Set Vercel Environment Variables
-In **Vercel Dashboard → Project → Settings → Environment Variables**, ensure these are set (tip: run `openssl rand -hex 32` locally to generate random secrets):
+In **Vercel Dashboard → Project → Settings → Environment Variables**:
 
 | Variable | Description | Example |
 | :--- | :--- | :--- |
-| `ADMIN_EMAIL` | Login email for the status page & Google OAuth linking | `you@example.com` |
+| `ADMIN_EMAIL` | Login email for status page & Google OAuth linking | `you@example.com` |
 | `ADMIN_PASSWORD` | Login password for admin & Google OAuth linking | `a-strong-password` |
 | `JWT_SECRET` | Random secret used to sign admin & OAuth access tokens | `<64-char-hex>` |
-| `DEVICE_SECRET_KEY` | Shared secret for ESP8266 WebSocket auth (`TASK_SECRET_KEY` also works) | `<64-char-hex>` |
-| `OAUTH_CLIENT_ID` | Client ID configured in Google Home Developer Console | `google-home-client` |
-| `OAUTH_CLIENT_SECRET` | Client Secret configured in Google Home Developer Console | `<your-oauth-secret>` |
-| `OAUTH_REDIRECT_URIS` | Allowed Google OAuth redirect URIs (comma-separated) | `https://oauth-redirect.googleusercontent.com/r/<YOUR_GCP_PROJECT_ID>,https://oauth-redirect-sandbox.googleusercontent.com/r/<YOUR_GCP_PROJECT_ID>` |
-
-*(Note: **Fluid Compute** is enabled automatically by `"fluid": true` in `vercel.json`. If your project is older, double-check **Settings → Functions → Fluid Compute** is toggled ON in Vercel.)*
+| `MQTT_API_URL` | EMQX Cloud Serverless API base URL | `https://xxx.emqxsl.com:8443/api/v5` |
+| `MQTT_API_APP_ID` | EMQX API Key App ID | `<app-id>` |
+| `MQTT_API_APP_SECRET` | EMQX API Key App Secret | `<app-secret>` |
+| `MQTT_WEBHOOK_SECRET` | Matches `X-Webhook-Secret` header in EMQX HTTP Connector | `<64-char-hex>` |
+| `MQTT_TOPIC_PREFIX` | MQTT topic namespace (must match `config.h`) | `acremote` |
+| `MQTT_DEVICE_ID` | Default device ID / MQTT client ID (must match `config.h`) | `esp8266-lg-ac` |
+| `OAUTH_CLIENT_ID` | Client ID in Google Home Developer Console | `google-home-client` |
+| `OAUTH_CLIENT_SECRET` | Client Secret in Google Home Developer Console | `<your-oauth-secret>` |
+| `OAUTH_REDIRECT_URIS` | Allowed Google OAuth redirect URIs (comma-separated) | `https://oauth-redirect.googleusercontent.com/r/<PROJECT_ID>` |
 
 ### C. Deploy to Vercel
-Push the `major-fix` branch and open a Pull Request into `main` (Vercel will build a Preview deployment on the PR, and auto-deploy Production as soon as you merge to `main`):
-
-```bash
-git push -u origin major-fix
-```
+Push your branch and deploy via Vercel Git integration (auto-builds `server.ts` as a standard serverless Express function — zero persistent WebSockets).
 
 ---
 
-## 2. Google Home Side
+## 3. Google Home Side
 
 In the [Google Home Developer Console](https://console.home.google.com/) (Cloud-to-Cloud integration):
-- **Client ID**: matches `OAUTH_CLIENT_ID` (default `google-home-client`)
+- **Client ID**: matches `OAUTH_CLIENT_ID`
 - **Client Secret**: matches `OAUTH_CLIENT_SECRET`
 - **Authorization URL**: `https://<YOUR_VERCEL_DOMAIN>/oauth/authorize`
 - **Token URL**: `https://<YOUR_VERCEL_DOMAIN>/oauth/token`
 - **Fulfillment URL**: `https://<YOUR_VERCEL_DOMAIN>/fulfillment`
 
-Once deployed:
-1. If not linked yet, link your integration in the **Google Home app** on your phone using `ADMIN_EMAIL` and `ADMIN_PASSWORD`.
-2. If already linked from v1, say: **"Hey Google, sync my devices"** so Google Home picks up the updated thermostat modes (`off`, `cool`, `fan-only`, `dry`, `on`) and toggles (`swing`, `high_cool`, `light`).
+If already linked from v2, no relinking is needed — all endpoints and OAuth tokens remain identical.
 
 ---
 
-## 3. Firmware Side (ESP8266 Config, Compile & Flash)
+## 4. Firmware Side (ESP8266 Config, Compile & Flash)
 
-> **Using a bare ESP-12S chip instead of a NodeMCU?** The exact same firmware works natively on the ESP-12S (`INJECT_PIN 14` = `GPIO14` / Pad 5). Follow **[firmware/ESP12S_SETUP.md](./firmware/ESP12S_SETUP.md)** for the full 16-pin diagram, 3.3V regulator + capacitor circuit for inside the AC, USB-to-TTL bootloader flashing wiring, and `Generic ESP8266 Module` Arduino IDE settings.
+> **Using a bare ESP-12S chip?** Follow **[firmware/ESP12S_SETUP.md](./firmware/ESP12S_SETUP.md)** for wiring and first-time USB-to-TTL flashing. The firmware MUST remain at **80 MHz** so `ac_injector.h` pulse timings stay exact.
 
-### A. Create Local `config.h`
-Copy the example config into `config.h` (which is gitignored so your WiFi password and secret are never committed):
-
-```bash
-cp firmware/LG_ACRemote/config.example.h firmware/LG_ACRemote/config.h
-```
-
-Open `firmware/LG_ACRemote/config.h` and fill in:
+### A. Update Local `config.h`
+Copy `firmware/LG_ACRemote/config.example.h` to `firmware/LG_ACRemote/config.h` (gitignored) and set:
 ```cpp
 #define WIFI_SSID "Your_2.4GHz_WiFi_Name"
 #define WIFI_PASSWORD "Your_WiFi_Password"
 
-// Your Vercel domain WITHOUT https:// or trailing slash
-#define WS_HOST "your-project.vercel.app"
-#define WS_PORT 443
-#define WS_PATH "/ws"
-#define WS_USE_SSL 1
+#define MQTT_HOST "your-deployment.emqxsl.com"
+#define MQTT_PORT 8883
+#define MQTT_USE_SSL 1
+#define MQTT_USERNAME "esp8266-ac"
+#define MQTT_PASSWORD "your-emqx-client-password"
 
-// Must match DEVICE_SECRET_KEY (or TASK_SECRET_KEY) on Vercel
-#define DEVICE_SECRET_KEY "paste-same-device-secret-here"
+#define MQTT_TOPIC_PREFIX "acremote"
+#define DEVICE_ID "esp8266-lg-ac"
 ```
 
-### B. Minimal CLI Toolchain (`arduino-cli` — Already Installed on This Mac)
-All flashing tools (`arduino-cli`, `esp8266:esp8266` core, `esptool`, `espota.py`, `WebSockets`, and `ArduinoJson`) are pre-installed. If setting up on a fresh machine later, run:
+### B. Install Required Library & Flash
+`WebSockets` is no longer needed; install `PubSubClient` instead:
 ```bash
-brew install arduino-cli
-arduino-cli config add board_manager.additional_urls https://arduino.esp8266.com/stable/package_esp8266com_index.json
-arduino-cli core update-index
-arduino-cli core install esp8266:esp8266
-arduino-cli lib install WebSockets ArduinoJson
-```
+arduino-cli lib install PubSubClient ArduinoJson
 
-### C. Compile, Flash (USB) & Update Wirelessly (ArduinoOTA) via CLI
-Verify hardware wiring first: **GPIO 14** (`D5` on NodeMCU / **Pad 5** on bare ESP-12S) → AC signal injection line, plus common `GND` (see [firmware/ESP12S_SETUP.md](./firmware/ESP12S_SETUP.md) for bare ESP-12S 3.3V power & USB-TTL bootloader wiring).
+# Compile
+make -C firmware compile-nodemcu
+make -C firmware compile-esp12s
 
-```bash
-# 1. List detected USB serial ports & network mDNS OTA devices
-make -C firmware ports
-
-# 2A. First-time USB flash — NodeMCU 1.0 (auto-detects USB port, or pass PORT=/dev/cu.xxx)
+# USB flash or wireless ArduinoOTA
 make -C firmware flash-nodemcu
-
-# 2B. First-time USB-TTL flash — Bare ESP-12S (hold GPIO0 to GND at reset first)
-make -C firmware flash-esp12s
-
-# 3. Open 115200 baud Serial Monitor in terminal (Ctrl+C to exit)
-make -C firmware monitor
-
-# 4. Future wireless updates via ArduinoOTA (works with mDNS hostname or IP, e.g. HOST=192.168.1.50)
 make -C firmware ota-nodemcu HOST=lg-ac-remote.local
 make -C firmware ota-esp12s  HOST=lg-ac-remote.local
-# (If OTA_PASSWORD is enabled in config.h, append AUTH=your-ota-password)
+
+# Serial monitor (115200 baud)
+make -C firmware monitor
+```
+
+Expected boot logs:
+```text
+[Boot] LG AC Remote v3.0.0
+[WiFi] Connected, IP: 192.168.1.x
+[MQTT] Connecting to your-deployment.emqxsl.com:8883...
+[MQTT] Connected as esp8266-lg-ac
+[MQTT] Adopting retained baseline state v1 silently
 ```
 
 ---
 
-## 4. Optional Testing & Verification
+## 5. Verification
 
-### 1. Run Automated Local Tests (Before Pushing)
+### 1. Local Automated Tests
 ```bash
-npm install
-npm run typecheck   # Verifies strict TypeScript compilation
-npm test            # Runs end-to-end Auth, OAuth2, Cold-Start & WebSocket tests
+npm run typecheck
+npm test
 ```
 
-### 2. Check Cloud Health & Active Storage Backend
+### 2. Cloud Health Probe
 ```bash
 curl https://<YOUR_VERCEL_DOMAIN>/healthz
 ```
-Expected response:
+Expected:
 ```json
-{"status":"ok","storage":"upstash-redis","deviceConnected":true,"timestamp":"..."}
-```
-*(Shows `"vercel-blob"` if using your Blob token, and `"deviceConnected": true` once the ESP8266 is online.)*
-
-### 3. Check ESP8266 Serial Monitor (`115200` baud)
-Right after flashing over USB, open **Tools → Serial Monitor** at `115200` baud. You should see:
-```text
-[Boot] LG AC Remote v2.0.0
-[WiFi] Connected, IP: 192.168.1.x
-[WS] Connected to your-project.vercel.app/ws
-[WS] Adopting baseline state v1 silently
+{"status":"ok","storage":"redis+blob","mqttConfigured":true,"deviceConnected":true,"timestamp":"..."}
 ```
 
-### 4. Test WebSocket Connection Without the ESP8266 (Optional CLI Test)
-You can simulate the ESP8266 from your laptop to confirm Vercel WebSockets work before flashing hardware:
+### 3. Test Webhook Auth & Publish From Terminal
 ```bash
-npx wscat -c "wss://<YOUR_VERCEL_DOMAIN>/ws" -H "X-Device-Secret: <YOUR_DEVICE_SECRET_KEY>"
-```
-You should immediately receive a `{"type":"welcome","version":...,"state":{...}}` JSON message.
+# Should return 401 without secret
+curl -i -X POST https://<YOUR_VERCEL_DOMAIN>/api/mqtt/webhook -H "Content-Type: application/json" -d '{}'
 
-### 5. Watch Live Status & Test Google Home
-1. Open `https://<YOUR_VERCEL_DOMAIN>/` in your browser and sign in with `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
-2. Confirm top-right shows **Live WS**, **ESP8266 Device** shows **Connected (1)**, and **State Sync** shows **v# (ACKed)**.
-3. Say **"Hey Google, turn on the AC"** and **"Hey Google, set AC to 23 degrees"** — watch the status page update instantaneously via WebSockets and the AC beep once per command.
+# Simulate EMQX connect webhook (returns 200)
+curl -X POST https://<YOUR_VERCEL_DOMAIN>/api/mqtt/webhook \
+  -H "Content-Type: application/json" \
+  -H "X-Webhook-Secret: <YOUR_MQTT_WEBHOOK_SECRET>" \
+  -d '{"event":"client.connected","clientid":"esp8266-lg-ac"}'
+```
+
+### 4. Status Dashboard & Google Home
+Open `https://<YOUR_VERCEL_DOMAIN>/`, confirm **MQTT Link: Online**, **MQTT Broker: Configured**, and trigger **"Hey Google, turn on the AC"**. The dashboard refreshes every 5 seconds while the tab is visible and pauses automatically when hidden.

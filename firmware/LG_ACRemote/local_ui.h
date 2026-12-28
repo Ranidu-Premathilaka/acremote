@@ -148,7 +148,7 @@ function render(meta) {
 
   if (meta) {
     const b = document.getElementById('cloudBadge');
-    if (meta.wsConnected) {
+    if (meta.cloudConnected ?? meta.wsConnected) {
       b.textContent = meta.localDirty ? 'Syncing Cloud…' : 'Cloud Online';
       b.className = 'badge ok';
     } else {
